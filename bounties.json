@@ -1,0 +1,41 @@
+{
+ "datum": "2026-12-11",
+ "bounties": [
+  {
+   "url": "https://github.com/tenstorrent/tt-metal/issues/69167",
+   "title": "[Bounty $3000] Fix ttnn.linear fused-bias reads for DRAM width-sharded weights",
+   "repo": "tenstorrent/tt-metal",
+   "amount": 3000,
+   "comments": 3,
+   "taken": true,
+   "created": "2026-12-09",
+   "age_days": 2,
+   "updated": "2026-12-11",
+   "labels": "bounty bounty_difficulty/hard",
+   "body": "<!-- Title: [Bounty $3000] Fix ttnn.linear fused-bias reads for DRAM width-sharded weights -->\n\n## Background\n\nWith a `WIDTH_SHARDED` weight and a fused bias in the default DRAM interleaved placement (what `ttnn.from_torch(..., device=...)` produces), `ttnn.linear` silently adds the wrong bias tiles — most output tiles get another tile's bias, with no error. TT's matmul gtest already marks this layout \"known broken,\" and Qwen2.5 model code works around it with a separate bias add on every decode token (`models/ttt_compat`, `tt-transformers` `Attention1D`).\n\n\n## Acceptance criteria\n\n1. Fix both readers (DRAM-sharded and 2D): when the bias isn't sharded like the weight, read it by page id through its `TensorAccessor`, as merged #57169 did. No `TT_FATAL` path — the default interleaved `[1, N]` bias must keep working.\n2. Tests parametrized over the bias layout and the three configs above, with more than one weight tile per bank, that fail on main and pass with the fix. (TT's existing fp32 partials-reload test uses this layout but its bias is too small to catch the bug — the new tests need a larger, tile-differentiating bias.)\n3. Before/after results on ttsim for Wormhole and Blackhole.\n4. Qwen2.5-32B and Qwen2.5-VL keep passing when switched to the fused interleaved bias — a few decode steps on ttsim is fine.\n\n\nNOTE THAT THIS BOUNTY IS SUBJECT TO THE [TENSTORRENT BOUNTY PROGRAM TERMS & CONDITIONS](https://docs.tenstorrent.com/bounty_terms.html). This issue is assigned to @EazyHood.",
+   "score": 666.7,
+   "stars": 176,
+   "repo_pushed_at": "2026-12-11T15:21:47Z",
+   "repo_language": "Python",
+   "recent_attempts": 0,
+   "open_prs_mentioning_issue": [],
+   "last_comments": [
+    {
+     "user": "EazyHood",
+     "at": "2026-12-09T21:11:46Z",
+     "body": "Thanks @jberkowitzTT "
+    },
+    {
+     "user": "juanmigueldacostaabella-boop",
+     "at": "2026-12-10T08:35:49Z",
+     "body": "## Proposed Solution for Issue #69167\n\n### Root Cause Analysis & Fix\nTechnical analysis and proposed resolution for tenstorrent/tt-metal #69167.\n\n### Proposed Code Patch\n```\n// Review specific implementation in tenstorrent/tt-metal #69167\n```\n\n---\n*Bounty Reward:* **$3000**\n*Payout Address (EVM / USDC / Base / Polygon / Arbitrum):* `0xBD856Da8AbD2e0720e0875a8bBb235a743fb653c`\n*Beneficiary Account:* @juanmigueldacostaabella-boop"
+    },
+    {
+     "user": "EazyHood",
+     "at": "2026-12-11T15:17:17Z",
+     "body": "Hi @jberkowitzTT, #69230 is ready for review whenever someone has time. It fixes #69167 and adds test_matmul_dram_sharded_bias_layout.py (70 cases). CI has not run on it yet, since it comes from a fork. Happy to rebase or change anything."
+    }
+   ]
+  }
+ ]
+}
