@@ -1,4 +1,3 @@
-import { existsSync } from 'node:fs';
 import { getAddress, isAddress } from 'ethers';
 
 // Same addresses on every Aero chain (Base, OP Mainnet, Arbitrum, Ethereum, Ink, Robinhood Chain, Arc),
@@ -9,13 +8,22 @@ export const AERO_METAQUOTER = '0x1dDfeC5058180C207F55BB77D95AcDd0d8227868';
 
 export type StakeMode = 'auto' | 'ja' | 'nein';
 
+/** Manual range: distance of the lower and upper bound from the price at the time of the rebalance, in percent. */
+export interface ManualRange {
+  below: number;
+  above: number;
+}
+
 export interface Config {
   rpcUrl: string;
   privateKey?: string;
   walletAddress?: string;
   positionId?: bigint;
   poolAddress?: string;
-  rangeWidthPercent?: number;
+  /** Unset: every rebalance keeps the ±percent of the start position (the one the bot took over). */
+  range?: ManualRange;
+  /** Fees and rewards go back into the position at least this often (hours); 0 switches it off. */
+  compoundHours: number;
   slippagePercent: number;
   waitMinutes: number;
   intervalSeconds: number;
@@ -33,10 +41,6 @@ export interface Config {
 }
 
 export class ConfigError extends Error {}
-
-export function loadEnvFile(path = process.env.ENV_DATEI ?? '.env'): void {
-  if (existsSync(path)) process.loadEnvFile(path);
-}
 
 export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const rpcUrl = text(env.RPC_URL);
@@ -59,10 +63,13 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
     positionId = BigInt(positionIdText);
   }
 
-  const rangeWidthPercent = optionalNumber(env.RANGE_BREITE_PROZENT, 'RANGE_BREITE_PROZENT');
-  if (rangeWidthPercent !== undefined && !(rangeWidthPercent > 0 && rangeWidthPercent <= 500)) {
-    throw new ConfigError('RANGE_BREITE_PROZENT muss zwischen 0 und 500 liegen (z. B. 5 für ±5 %).');
+  const rangePercent = optionalNumber(env.RANGE_BREITE_PROZENT, 'RANGE_BREITE_PROZENT');
+  if (rangePercent !== undefined && !(rangePercent > 0 && rangePercent < 100)) {
+    throw new ConfigError('RANGE_BREITE_PROZENT muss zwischen 0 und 100 liegen (z. B. 5 für 5 % unter bis 5 % über dem Preis).');
   }
+
+  const compoundHours = nonNegative(env.AUTO_COMPOUND_STUNDEN, 24, 'AUTO_COMPOUND_STUNDEN');
+  if (compoundHours > 24 * 30) throw new ConfigError('AUTO_COMPOUND_STUNDEN darf höchstens 720 sein (0 schaltet es aus).');
 
   const slippagePercent = number(env.SLIPPAGE_PROZENT, 0.5, 'SLIPPAGE_PROZENT');
   if (!(slippagePercent > 0 && slippagePercent <= 5)) {
@@ -80,7 +87,8 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
     walletAddress,
     positionId,
     poolAddress: optionalAddress(env.POOL_ADRESSE, 'POOL_ADRESSE'),
-    rangeWidthPercent,
+    range: rangePercent === undefined ? undefined : { below: rangePercent, above: rangePercent },
+    compoundHours,
     slippagePercent,
     waitMinutes: nonNegative(env.WARTEZEIT_MINUTEN, 5, 'WARTEZEIT_MINUTEN'),
     intervalSeconds: Math.max(5, nonNegative(env.PRUEF_INTERVALL_SEKUNDEN, 30, 'PRUEF_INTERVALL_SEKUNDEN')),

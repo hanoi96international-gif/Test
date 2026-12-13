@@ -19,41 +19,44 @@ export function isInRange(tick: number, tickLower: number, tickUpper: number): b
   return tick >= tickLower && tick < tickUpper;
 }
 
-/** Range width in ticks for "±percent around the price", rounded to whole tick spacings (at least one). */
-export function widthTicksFromPercent(percent: number, tickSpacing: number): number {
-  if (!(percent > 0)) throw new Error('Die Range-Breite muss größer als 0 sein.');
-  const halfWidth = Math.log(1 + percent / 100) / Math.log(1.0001);
-  const spacings = Math.max(1, Math.round((2 * halfWidth) / tickSpacing));
-  return spacings * tickSpacing;
-}
-
 /**
- * New range of `widthTicks` (rounded to tick spacings) centred on the current tick.
- * The current tick is always inside the result: tickLower <= tick < tickUpper.
+ * Range set by distances from the current price: lower bound at price × (1 − below/100), upper bound at
+ * price × (1 + above/100), both rounded to the tick spacing. The current tick is always inside the result.
  */
-export function computeRange(
+export function rangeFromPercent(
   currentTick: number,
   tickSpacing: number,
-  widthTicks: number,
+  belowPercent: number,
+  abovePercent: number,
 ): { tickLower: number; tickUpper: number } {
   if (!Number.isInteger(tickSpacing) || tickSpacing <= 0) throw new Error(`Ungültiges Tick-Spacing ${tickSpacing}`);
-  const spacings = Math.max(1, Math.round(widthTicks / tickSpacing));
+  if (!(belowPercent > 0 && belowPercent < 100)) throw new Error('Der Abstand nach unten muss zwischen 0 und 100 % liegen.');
+  if (!(abovePercent > 0)) throw new Error('Der Abstand nach oben muss größer als 0 % sein.');
+  const logBase = Math.log(1.0001);
+  const lowerExact = currentTick + Math.log(1 - belowPercent / 100) / logBase;
+  const upperExact = currentTick + Math.log(1 + abovePercent / 100) / logBase;
   const minTick = Math.ceil(MIN_TICK / tickSpacing) * tickSpacing;
   const maxTick = Math.floor(MAX_TICK / tickSpacing) * tickSpacing;
   const base = Math.floor(currentTick / tickSpacing) * tickSpacing;
-  const below = Math.floor(spacings / 2);
-  let tickLower = base - below * tickSpacing;
-  let tickUpper = base + (spacings - below) * tickSpacing;
-  if (tickLower < minTick) {
-    tickUpper += minTick - tickLower;
-    tickLower = minTick;
-  }
-  if (tickUpper > maxTick) {
-    tickLower -= tickUpper - maxTick;
-    tickUpper = maxTick;
-  }
-  tickLower = Math.max(tickLower, minTick);
+  // `+ 0` turns -0 into 0
+  let tickLower = Math.max(Math.min(Math.round(lowerExact / tickSpacing) * tickSpacing, base), minTick) + 0;
+  let tickUpper = Math.min(Math.max(Math.round(upperExact / tickSpacing) * tickSpacing, base + tickSpacing), maxTick) + 0;
+  if (tickUpper - tickLower < tickSpacing) tickLower = tickUpper - tickSpacing;
   return { tickLower, tickUpper };
+}
+
+/**
+ * The ±percent of a range set around a price P as P × (1 − p) … P × (1 + p). Only the ratio of the bounds
+ * matters, so the result is the same whichever token the price is quoted in.
+ */
+export function symmetricPercent(tickLower: number, tickUpper: number): number {
+  const ratio = Math.pow(1.0001, tickUpper - tickLower);
+  return Number.isFinite(ratio) ? Math.min(((ratio - 1) / (ratio + 1)) * 100, 99.99) : 99.99;
+}
+
+/** Price width of a range in percent: (upper price / lower price − 1) × 100. */
+export function rangeWidthPercent(tickLower: number, tickUpper: number): number {
+  return (Math.pow(1.0001, tickUpper - tickLower) - 1) * 100;
 }
 
 /**
@@ -126,18 +129,15 @@ export function valueInToken1(amount0: number, amount1: number, sqrtP: number): 
   return amount0 * sqrtP * sqrtP + amount1;
 }
 
-/** Amounts held by a position that is completely outside its range (plus nothing inside). */
-export function amountsOutOfRange(
+/** Token amounts (raw units) behind `liquidity` in [sqrtA, sqrtB] at the sqrt price sqrtP. */
+export function amountsForLiquidity(
   liquidity: number,
-  tick: number,
-  tickLower: number,
-  tickUpper: number,
+  sqrtP: number,
+  sqrtA: number,
+  sqrtB: number,
 ): { amount0: number; amount1: number } {
-  const sqrtA = sqrtPriceAtTick(tickLower);
-  const sqrtB = sqrtPriceAtTick(tickUpper);
-  if (tick < tickLower) return { amount0: (liquidity * (sqrtB - sqrtA)) / (sqrtA * sqrtB), amount1: 0 };
-  if (tick >= tickUpper) return { amount0: 0, amount1: liquidity * (sqrtB - sqrtA) };
-  const sqrtP = sqrtPriceAtTick(tick);
+  if (sqrtP <= sqrtA) return { amount0: (liquidity * (sqrtB - sqrtA)) / (sqrtA * sqrtB), amount1: 0 };
+  if (sqrtP >= sqrtB) return { amount0: 0, amount1: liquidity * (sqrtB - sqrtA) };
   return { amount0: (liquidity * (sqrtB - sqrtP)) / (sqrtP * sqrtB), amount1: liquidity * (sqrtP - sqrtA) };
 }
 

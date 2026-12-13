@@ -3,60 +3,83 @@ import { test } from 'node:test';
 import {
   MAX_TICK,
   MIN_TICK,
-  amountsOutOfRange,
+  amountsForLiquidity,
   applySlippage,
-  computeRange,
   estimateSwap,
   humanPrice,
   isInRange,
+  rangeFromPercent,
+  rangeWidthPercent,
   refineSwap,
   requiredRatio,
   sqrtPriceAtTick,
+  symmetricPercent,
   toBigIntFloor,
-  widthTicksFromPercent,
 } from '../src/math.ts';
 
-test('computeRange keeps the current tick inside, aligned and with the requested width', () => {
-  let seed = 42;
+test('rangeFromPercent puts the bounds at the given distances below and above the price', () => {
+  // 5 % below: ln(0.95) / ln(1.0001) ≈ −513 ticks, 5 % above: ln(1.05) / ln(1.0001) ≈ +488 ticks
+  assert.deepEqual(rangeFromPercent(0, 1, 5, 5), { tickLower: -513, tickUpper: 488 });
+  assert.deepEqual(rangeFromPercent(1050, 100, 5, 5), { tickLower: 500, tickUpper: 1500 });
+  // asymmetric: 10 % below (≈ −1054 ticks), 30 % above (≈ +2624 ticks), rounded to the spacing of 10
+  assert.deepEqual(rangeFromPercent(0, 10, 10, 30), { tickLower: -1050, tickUpper: 2620 });
+  // tiny distances still give one spacing around the price
+  assert.deepEqual(rangeFromPercent(1050, 200, 0.01, 0.01), { tickLower: 1000, tickUpper: 1200 });
+  assert.throws(() => rangeFromPercent(0, 10, 0, 5));
+  assert.throws(() => rangeFromPercent(0, 10, 100, 5));
+  assert.throws(() => rangeFromPercent(0, 10, 5, 0));
+});
+
+test('rangeFromPercent keeps the current tick inside and stays on the tick grid', () => {
+  let seed = 7;
   const random = () => {
     seed = (seed * 1103515245 + 12345) % 2 ** 31;
     return seed / 2 ** 31;
   };
+  const logBase = Math.log(1.0001);
   for (const tickSpacing of [1, 10, 50, 100, 200, 2000]) {
     for (let i = 0; i < 500; i++) {
-      const tick = Math.round((random() - 0.5) * 400_000);
-      const spacings = 1 + Math.floor(random() * 40);
-      const { tickLower, tickUpper } = computeRange(tick, tickSpacing, spacings * tickSpacing);
+      const tick = Math.round((random() - 0.5) * 1_600_000);
+      const below = 0.01 + random() * 90;
+      const above = 0.01 + random() * 400;
+      const { tickLower, tickUpper } = rangeFromPercent(tick, tickSpacing, below, above);
       assert.ok(isInRange(tick, tickLower, tickUpper), `tick ${tick} in [${tickLower}, ${tickUpper})`);
-      assert.equal(tickLower % tickSpacing === 0, true);
-      assert.equal(tickUpper % tickSpacing === 0, true);
-      assert.equal(tickUpper - tickLower, spacings * tickSpacing);
+      assert.equal(Math.abs(tickLower % tickSpacing), 0);
+      assert.equal(Math.abs(tickUpper % tickSpacing), 0);
+      assert.ok(tickLower >= MIN_TICK && tickUpper <= MAX_TICK);
+      // away from the limits, each bound is the nearest grid tick to the exact one (or moved to keep the tick inside)
+      const exactLower = tick + Math.log(1 - below / 100) / logBase;
+      const exactUpper = tick + Math.log(1 + above / 100) / logBase;
+      if (tickLower > MIN_TICK + tickSpacing && exactLower < tick - tickSpacing) {
+        assert.ok(Math.abs(tickLower - exactLower) <= tickSpacing / 2 + 1e-6);
+      }
+      if (tickUpper < MAX_TICK - tickSpacing && exactUpper > tick + 2 * tickSpacing) {
+        assert.ok(Math.abs(tickUpper - exactUpper) <= tickSpacing / 2 + 1e-6);
+      }
     }
   }
 });
 
-test('computeRange centres the range on the price', () => {
-  assert.deepEqual(computeRange(1050, 100, 1000), { tickLower: 500, tickUpper: 1500 });
-  assert.deepEqual(computeRange(-1050, 100, 1000), { tickLower: -1600, tickUpper: -600 });
-  assert.deepEqual(computeRange(7, 1, 1), { tickLower: 7, tickUpper: 8 });
+test('symmetricPercent gives back the ± distance a range was made with', () => {
+  for (const percent of [0.5, 1, 2.5, 5, 10, 25, 50, 90]) {
+    for (const tick of [0, 12_345, -200_000]) {
+      const { tickLower, tickUpper } = rangeFromPercent(tick, 1, percent, percent);
+      // one tick of rounding per bound moves the price by 0.01 %
+      assert.ok(Math.abs(symmetricPercent(tickLower, tickUpper) - percent) < 0.01 + percent * 1e-4, `${percent} % at ${tick}`);
+    }
+  }
+  // a range from 2700 to 3300 around a price of 3000 is ±10 %
+  const lower = Math.log(2700) / Math.log(1.0001);
+  const upper = Math.log(3300) / Math.log(1.0001);
+  assert.ok(Math.abs(symmetricPercent(lower, upper) - 10) < 1e-9);
+  // only the width counts, so the token order does not matter
+  assert.equal(symmetricPercent(-1500, 700), symmetricPercent(-700, 1500));
+  assert.equal(symmetricPercent(MIN_TICK, MAX_TICK), 99.99);
 });
 
-test('computeRange stays within the tick limits', () => {
-  // lowest and highest tick a pool with spacing 200 can use
-  const minUsable = Math.ceil(MIN_TICK / 200) * 200;
-  const maxUsable = Math.floor(MAX_TICK / 200) * 200;
-  const low = computeRange(minUsable + 5, 200, 4000);
-  assert.deepEqual(low, { tickLower: minUsable, tickUpper: minUsable + 4000 });
-  const high = computeRange(maxUsable - 5, 200, 4000);
-  assert.deepEqual(high, { tickLower: maxUsable - 4000, tickUpper: maxUsable });
-});
-
-test('widthTicksFromPercent converts ±percent to whole tick spacings', () => {
-  // ±5 % is ln(1.05) / ln(1.0001) ≈ 488 ticks per side
-  assert.equal(widthTicksFromPercent(5, 100), 1000);
-  assert.equal(widthTicksFromPercent(5, 1), 976);
-  assert.equal(widthTicksFromPercent(0.01, 200), 200); // at least one spacing
-  assert.throws(() => widthTicksFromPercent(0, 100));
+test('rangeWidthPercent is the price ratio of the bounds', () => {
+  assert.ok(Math.abs(rangeWidthPercent(0, 1000) - 10.5165) < 1e-3);
+  assert.equal(rangeWidthPercent(500, 500), 0);
 });
 
 test('isInRange uses the pool convention tickLower <= tick < tickUpper', () => {
@@ -134,11 +157,19 @@ test('refineSwap accounts for the price impact of the swap itself', () => {
   assert.ok(after < 1e-4, `refined estimate is off by ${after}`);
 });
 
-test('amountsOutOfRange returns one token only', () => {
-  const below = amountsOutOfRange(1e18, -100, 0, 1000);
+test('amountsForLiquidity: one token outside the range, both inside, continuous at the edges', () => {
+  const sqrtA = sqrtPriceAtTick(0);
+  const sqrtB = sqrtPriceAtTick(1000);
+  const below = amountsForLiquidity(1e18, sqrtPriceAtTick(-100), sqrtA, sqrtB);
   assert.ok(below.amount0 > 0 && below.amount1 === 0);
-  const above = amountsOutOfRange(1e18, 1000, 0, 1000);
+  const above = amountsForLiquidity(1e18, sqrtPriceAtTick(1100), sqrtA, sqrtB);
   assert.ok(above.amount0 === 0 && above.amount1 > 0);
+  const inside = amountsForLiquidity(1e18, sqrtPriceAtTick(500), sqrtA, sqrtB);
+  assert.ok(inside.amount0 > 0 && inside.amount1 > 0);
+  const atLower = amountsForLiquidity(1e18, sqrtA * (1 + 1e-12), sqrtA, sqrtB);
+  assert.ok(Math.abs(atLower.amount0 / below.amount0 - 1) < 1e-9);
+  const atUpper = amountsForLiquidity(1e18, sqrtB * (1 - 1e-12), sqrtA, sqrtB);
+  assert.ok(Math.abs(atUpper.amount1 / above.amount1 - 1) < 1e-9);
 });
 
 test('humanPrice applies the token decimals', () => {

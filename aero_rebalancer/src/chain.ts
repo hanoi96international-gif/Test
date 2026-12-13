@@ -1,5 +1,5 @@
 import {
-  type JsonRpcProvider,
+  type JsonRpcApiProvider,
   type TransactionReceipt,
   type TransactionRequest,
   Transaction,
@@ -7,7 +7,6 @@ import {
   ZeroAddress,
   getAddress,
   id,
-  isError,
   parseUnits,
 } from 'ethers';
 
@@ -70,10 +69,12 @@ export type PendingStatus =
 
 export class Chain {
   constructor(
-    readonly provider: JsonRpcProvider,
+    readonly provider: JsonRpcApiProvider,
     readonly wallet: Wallet | undefined,
     readonly chainId: bigint,
     private readonly log: (message: string) => void,
+    /** How often to ask for the receipt of a sent transaction. */
+    private readonly pollMs = 2000,
   ) {}
 
   get chainName(): string {
@@ -139,12 +140,15 @@ export class Chain {
     return receipt;
   }
 
+  /** Polls for the receipt (plain requests only, no block subscriptions that keep timers running). */
   async waitForReceipt(hash: string, timeoutMs: number): Promise<TransactionReceipt | null> {
-    try {
-      return await this.provider.waitForTransaction(hash, 1, timeoutMs);
-    } catch (error) {
-      if (isError(error, 'TIMEOUT')) return null;
-      throw error;
+    const end = Date.now() + timeoutMs;
+    for (;;) {
+      const receipt = await this.provider.getTransactionReceipt(hash);
+      if (receipt) return receipt;
+      const left = end - Date.now();
+      if (left <= 0) return null;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(this.pollMs, left)));
     }
   }
 
@@ -225,6 +229,20 @@ export function netTokenFlow(
     if (from === account) net -= value;
   }
   return net;
+}
+
+/** ERC-20 tokens `account` received in this transaction from anyone but `notFrom` (rewards of a gauge). */
+export function incomingTransfers(receipt: TransactionReceipt, account: string, notFrom: string[]): Map<string, bigint> {
+  const excluded = new Set(notFrom.map((address) => getAddress(address)));
+  const result = new Map<string, bigint>();
+  for (const log of receipt.logs) {
+    if (log.topics[0] !== TRANSFER_TOPIC || log.topics.length !== 3) continue;
+    const from = topicToAddress(log.topics[1]!);
+    if (topicToAddress(log.topics[2]!) !== account || excluded.has(from)) continue;
+    const token = getAddress(log.address);
+    result.set(token, (result.get(token) ?? 0n) + (log.data === '0x' ? 0n : BigInt(log.data)));
+  }
+  return result;
 }
 
 /** Token ID of the position NFT minted to `account` in this transaction. */

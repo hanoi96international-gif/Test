@@ -1,10 +1,16 @@
-import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { JsonRpcProvider, Wallet, getAddress } from 'ethers';
 import { Chain, describeError } from './chain.ts';
-import { ConfigError, loadEnvFile, readConfig } from './config.ts';
+import { ConfigError, readConfig } from './config.ts';
+import { fileDocument } from './files.ts';
+import { acquireLock } from './lock.ts';
 import { createNotifier } from './notify.ts';
 import { Rebalancer } from './rebalancer.ts';
 import { StateStore } from './state.ts';
+
+function loadEnvFile(path = process.env.ENV_DATEI ?? '.env'): void {
+  if (existsSync(path)) process.loadEnvFile(path);
+}
 
 async function main(): Promise<void> {
   const oneShot = process.argv.includes('--einmal');
@@ -27,8 +33,8 @@ async function main(): Promise<void> {
   }
 
   const chain = new Chain(provider, wallet, network.chainId, out.log);
-  if (!oneShot) acquireLock(`${cfg.stateFile}.lock`);
-  const bot = new Rebalancer(cfg, chain, new StateStore(cfg.stateFile, oneShot), out, account, oneShot);
+  if (!oneShot) acquireLock(`${cfg.stateFile}.lock`, 'Der Bot');
+  const bot = new Rebalancer(cfg, chain, new StateStore(fileDocument(cfg.stateFile), oneShot), out, account, { oneShot });
   await bot.init();
 
   if (oneShot) {
@@ -72,36 +78,6 @@ async function main(): Promise<void> {
     });
   }
   provider.destroy();
-}
-
-/** Prevents two bots from managing the same position (and state file) at the same time. */
-function acquireLock(path: string): void {
-  if (existsSync(path)) {
-    const pid = Number(readFileSync(path, 'utf8'));
-    if (pid && isRunning(pid)) {
-      throw new ConfigError(`Der Bot läuft schon (Prozess ${pid}). Zwei Bots für dieselbe Zustandsdatei sind nicht erlaubt.`);
-    }
-    unlinkSync(path);
-  }
-  const fd = openSync(path, 'wx');
-  writeSync(fd, String(process.pid));
-  closeSync(fd);
-  process.on('exit', () => {
-    try {
-      unlinkSync(path);
-    } catch {
-      // already gone
-    }
-  });
-}
-
-function isRunning(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
-  }
 }
 
 /** Host of the RPC URL only: many RPC URLs contain an API key. */

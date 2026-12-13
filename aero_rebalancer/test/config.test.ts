@@ -10,6 +10,7 @@ test('defaults are safe: test mode on, 0.5 % slippage, 5 minutes waiting time', 
   assert.equal(cfg.slippagePercent, 0.5);
   assert.equal(cfg.waitMinutes, 5);
   assert.equal(cfg.stake, 'auto');
+  assert.equal(cfg.range, undefined, 'without a setting every rebalance keeps the start width');
   assert.equal(cfg.positionManager, AERO_POSITION_MANAGER);
   assert.equal(cfg.privateKey, `0x${KEY}`);
 });
@@ -24,7 +25,7 @@ test('accepts German number formats and position ids with #', () => {
     STAKEN: 'Nein',
   });
   assert.equal(cfg.positionId, 12345n);
-  assert.equal(cfg.rangeWidthPercent, 2.5);
+  assert.deepEqual(cfg.range, { below: 2.5, above: 2.5 });
   assert.equal(cfg.testMode, false);
   assert.equal(cfg.stake, 'nein');
 });
@@ -39,6 +40,7 @@ test('refuses live mode without key and broken values', () => {
   assert.throws(() => readConfig({ RPC_URL: 'x', PRIVATE_KEY: KEY, SLIPPAGE_PROZENT: '20' }), /SLIPPAGE/);
   assert.throws(() => readConfig({ RPC_URL: 'x', PRIVATE_KEY: KEY, POSITION_ID: 'abc' }), /keine Zahl/);
   assert.throws(() => readConfig({ RPC_URL: 'x', PRIVATE_KEY: KEY, STAKEN: 'vielleicht' }), /STAKEN/);
+  assert.throws(() => readConfig({ RPC_URL: 'x', PRIVATE_KEY: KEY, RANGE_BREITE_PROZENT: '100' }), /RANGE_BREITE_PROZENT/);
 });
 
 test('test mode works with a wallet address instead of a key', () => {

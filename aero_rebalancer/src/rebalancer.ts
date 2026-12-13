@@ -4,6 +4,7 @@ import {
   type TransactionReceipt,
   type TransactionRequest,
   ZeroAddress,
+  formatEther,
   formatUnits,
   getAddress,
   isError,
@@ -19,23 +20,34 @@ import {
   QUOTER_ABI,
   ROUTER_ABI,
 } from './abis.ts';
-import { type Chain, PendingError, RevertedError, describeError, mintedTokenId, netTokenFlow } from './chain.ts';
+import {
+  type Chain,
+  PendingError,
+  RevertedError,
+  describeError,
+  incomingTransfers,
+  mintedTokenId,
+  netTokenFlow,
+} from './chain.ts';
 import { type Config, ConfigError } from './config.ts';
 import {
-  amountsOutOfRange,
+  amountsForLiquidity,
   applySlippage,
-  computeRange,
   estimateSwap,
   humanPrice,
   isInRange,
+  rangeFromPercent,
+  rangeWidthPercent,
   refineSwap,
   sqrtPriceAtTick,
   sqrtPriceX96ToNumber,
+  symmetricPercent,
   toBigIntFloor,
   valueInToken1,
-  widthTicksFromPercent,
 } from './math.ts';
 import type { Notifier } from './notify.ts';
+import { type PnlValue, addSample, emptyStats, profitAndLoss } from './pnl.ts';
+import { PriceOracle } from './prices.ts';
 import { type BotState, type RebalanceState, type StateStore, type Step, type TxKind, emptyState } from './state.ts';
 
 const npmIface = new Interface(POSITION_MANAGER_ABI);
@@ -50,25 +62,138 @@ const MAX_REPLANS = 3;
 /** Pause after the price left the planned range several times in a row (avoids swapping back and forth). */
 const REPLAN_PAUSE_MS = 15 * 60_000;
 const STUCK_MS = 15 * 60_000;
-const DAY_MS = 24 * 60 * 60_000;
+const HOUR_MS = 60 * 60_000;
+const DAY_MS = 24 * HOUR_MS;
 const HEARTBEAT_MS = 10 * 60_000;
 /** Swaps smaller than this share of the position value are skipped (the rest stays in the wallet). */
 const DUST_FRACTION = 0.001;
+/** Rough gas of a compound, to see whether the fees or rewards are worth it. */
+const COMPOUND_GAS_UNSTAKED = 900_000n;
+const COMPOUND_GAS_STAKED = 2_200_000n;
 /**
  * Pools with a gauge settle emissions once per block (on stake, unstake and swaps that cross a tick) and relay
  * a report to the gauge tape with a 200k gas cap. An estimate made in a block in which the pool has already
  * settled misses that path, so these transactions get extra gas. Unused gas is not charged.
  */
 const GAUGE_SETTLE_GAS = 300_000n;
-const SETTLING_KINDS: ReadonlySet<TxKind> = new Set(['unstake', 'swap', 'stake']);
+const SETTLING_KINDS: ReadonlySet<TxKind> = new Set(['unstake', 'swap', 'swapReward', 'stake']);
 
-const STEP_NAMES: Record<Step, string> = {
+export const STEP_NAMES: Record<Step, string> = {
   unstake: 'aus dem Gauge holen',
   withdraw: 'Liquidität abziehen',
+  collect: 'Gebühren einsammeln',
+  swapReward: 'AERO-Rewards tauschen',
   swap: 'tauschen',
   mint: 'neue Position anlegen',
-  stake: 'neue Position staken',
+  increase: 'in die Position einzahlen',
+  stake: 'Position staken',
 };
+
+/** Wording of hints that tell the user where to change something. */
+const HINTS = {
+  cli: {
+    observeMode: 'TESTMODUS',
+    otherPosition: 'Trage eine andere POSITION_ID ein.',
+    newPosition: 'Trage eine neue POSITION_ID ein, wenn der Bot weitermachen soll.',
+    goLive: 'Mit TESTMODUS=nein in der .env führt der Bot das wirklich aus.',
+    paused: 'Nach dem Beheben der Ursache neu starten.',
+    resume: 'Behebe die Ursache und starte den Bot neu, er macht an derselben Stelle weiter.',
+    widerRange: 'wähle eine größere RANGE_BREITE_PROZENT',
+    openInObserveMode: 'Im TESTMODUS wird er nicht fortgesetzt.',
+  },
+  app: {
+    observeMode: 'Nur beobachten',
+    otherPosition: 'Füge in der App eine andere Position hinzu.',
+    newPosition: 'Füge die neue Position in der App hinzu, wenn der Bot weitermachen soll.',
+    goLive: 'Im Modus „Automatisch“ führt der Bot das wirklich aus.',
+    paused: 'Nach dem Beheben der Ursache in der App auf „Fortsetzen“ tippen.',
+    resume: 'Behebe die Ursache und tippe in der App auf „Fortsetzen“, der Bot macht an derselben Stelle weiter.',
+    widerRange: 'stelle eine breitere Range ein',
+    openInObserveMode: 'Er läuft nur im Modus „Automatisch“ weiter.',
+  },
+} as const;
+
+export interface RebalancerOptions {
+  /** Single status check: shows the plan at once instead of waiting WARTEZEIT_MINUTEN. */
+  oneShot?: boolean;
+  /** Where the user changes settings (command line or app); only changes the wording of hints. */
+  ui?: 'cli' | 'app';
+}
+
+/** A range with its bounds as human prices (token1 per token0). */
+export interface RangeView {
+  tickLower: number;
+  tickUpper: number;
+  priceLower: number;
+  priceUpper: number;
+  /** (upper price / lower price − 1) × 100 */
+  widthPercent: number;
+}
+
+/** What the app shows about a position. Amounts and prices in human units. */
+export interface PositionView {
+  tokenId: string;
+  pool: string;
+  token0: string;
+  token1: string;
+  tickSpacing: number;
+  price: number;
+  range: RangeView;
+  inRange: boolean;
+  empty: boolean;
+  staked: boolean;
+  hasGauge: boolean;
+  amount0: number;
+  amount1: number;
+  /** Trading fees not collected yet (unstaked positions). */
+  fees0: number;
+  fees1: number;
+  /** Value of position and open fees in token1. */
+  value: number;
+  /** Rewards the gauge would pay out now (staked positions only). */
+  rewards?: number;
+  rewardSymbol?: string;
+  start?: RangeView & { percent: number };
+  /** Range the next rebalance would use at the current price. */
+  next: RangeView & { manual: boolean; below: number; above: number };
+  /** End of the minimum stake time; unstaking earlier forfeits the rewards. */
+  penaltyEndBlock?: string;
+  /** Value of position, open fees, rewards and leftovers in the unit of the profit and loss. */
+  totalValue?: number;
+  unit?: string;
+  pnl?: PnlValue[];
+  updatedAt: number;
+}
+
+export interface BotStatus {
+  tokenId?: string;
+  position?: PositionView;
+  outOfRangeSince?: number;
+  rebalance?: {
+    kind: 'rebalance' | 'compound';
+    step: Step;
+    stepName: string;
+    startedAt: number;
+    manual: boolean;
+    pendingTx?: string;
+    retryAt?: number;
+  };
+  paused?: string;
+  manualRequested: boolean;
+  compound: { hours: number; last?: number; next?: number; requested: boolean };
+  leftover0?: number;
+  leftover1?: number;
+  gasEth?: number;
+  history: {
+    kind: 'rebalance' | 'compound';
+    at: number;
+    oldTokenId: string;
+    newTokenId: string;
+    priceLower?: number;
+    priceUpper?: number;
+    manual: boolean;
+  }[];
+}
 
 interface TokenInfo {
   address: string;
@@ -89,7 +214,7 @@ interface PoolView {
   fee: number;
 }
 
-interface PositionView {
+interface PositionData {
   tokenId: bigint;
   tickLower: number;
   tickUpper: number;
@@ -115,15 +240,24 @@ export class Rebalancer {
   private readonly router: Contract;
   private readonly quoter: Contract;
   private factory?: Contract;
+  private oracle?: PriceOracle;
+  private spacings?: number[];
   private readonly tokens = new Map<string, TokenInfo>();
   private readonly pools = new Map<string, PoolMeta>();
   private failures = 0;
   private paused?: string;
   private previewShown = false;
+  private compoundPreviewShown = false;
   private limitNotified = false;
   private quoterWarned = false;
   private lastHeartbeat = 0;
   private lastThrottled = { message: '', at: 0 };
+  private manualRequested = false;
+  private compoundRequested = false;
+  private view?: PositionView;
+  private readonly gasRecorded = new Set<string>();
+  private readonly oneShot: boolean;
+  private readonly hints: (typeof HINTS)['cli' | 'app'];
 
   constructor(
     private readonly cfg: Config,
@@ -131,9 +265,10 @@ export class Rebalancer {
     private readonly store: StateStore,
     private readonly out: Notifier,
     private readonly account: string,
-    /** Single status check: shows the plan at once instead of waiting WARTEZEIT_MINUTEN. */
-    private readonly oneShot = false,
+    options: RebalancerOptions = {},
   ) {
+    this.oneShot = options.oneShot ?? false;
+    this.hints = HINTS[options.ui ?? 'cli'];
     this.npm = new Contract(cfg.positionManager, POSITION_MANAGER_ABI, chain.provider);
     this.router = new Contract(cfg.swapRouter, ROUTER_ABI, chain.provider);
     this.quoter = new Contract(cfg.quoter, QUOTER_ABI, chain.provider);
@@ -143,7 +278,7 @@ export class Rebalancer {
     const provider = this.chain.provider;
     if ((await provider.getCode(this.cfg.positionManager)) === '0x') {
       throw new ConfigError(
-        `Auf ${this.chain.chainName} gibt es unter ${this.cfg.positionManager} keinen Aero-Position-Manager. Stimmt die RPC_URL?`,
+        `Auf ${this.chain.chainName} gibt es unter ${this.cfg.positionManager} keinen Aero-Position-Manager. Stimmt die RPC-URL?`,
       );
     }
     const factoryAddress = getAddress(await this.npm.factory());
@@ -151,6 +286,7 @@ export class Rebalancer {
       throw new ConfigError('Router und Position-Manager gehören zu verschiedenen Factories. Prüfe ROUTER_ADRESSE.');
     }
     this.factory = new Contract(factoryAddress, FACTORY_ABI, provider);
+    this.oracle = new PriceOracle(provider, this.factory, this.chain.chainId);
 
     this.state = this.store.load();
     const configured = this.cfg.positionId?.toString();
@@ -175,37 +311,62 @@ export class Rebalancer {
       this.state.leftover1 = '0';
     }
     this.state.pool = position.pool;
-    this.save();
+    // during an open rebalance this is still the old position, whose range is intact
+    this.state.start ??= {
+      tokenId: position.tokenId.toString(),
+      tickLower: position.tickLower,
+      tickUpper: position.tickUpper,
+      at: Date.now(),
+    };
+    this.state.start.percent ??= symmetricPercent(this.state.start.tickLower, this.state.start.tickUpper);
+    this.state.lastCompoundAt ??= Date.now();
 
     const meta = await this.poolMeta(position.pool);
     const pool = await this.readPool(position.pool);
+    this.oracle.learn([meta.token0, meta.token1]);
+    if (!this.state.stats) {
+      const dollars = (await this.oracle.usd(meta.token1.address)) !== undefined;
+      this.state.stats = emptyStats(dollars ? 'USD' : meta.token1.symbol, Date.now());
+    }
+    this.save();
+
     const balance = await provider.getBalance(this.account);
     this.out.log(
       `Aero-Rebalancer auf ${this.chain.chainName} | Wallet ${this.account} | ` +
-        (this.cfg.testMode ? 'TESTMODUS: es werden keine Transaktionen gesendet' : 'LIVE: der Bot handelt selbst'),
+        (this.cfg.testMode ? `${this.hints.observeMode}: es werden keine Transaktionen gesendet` : 'LIVE: der Bot handelt selbst'),
     );
     this.out.log(
       `Position #${position.tokenId}: ${meta.token0.symbol}/${meta.token1.symbol}, Tick-Spacing ${meta.tickSpacing}, ` +
         `${position.staked ? 'im Gauge gestaked' : 'nicht gestaked'}`,
     );
     this.out.log(this.describeRange(meta, pool, position.tickLower, position.tickUpper));
+    this.out.log(`Range beim Rebalance: ${this.describeRangeSetting()}`);
+    this.out.log(
+      this.cfg.compoundHours > 0
+        ? `Auto-Compound: spätestens alle ${formatNumber(this.cfg.compoundHours)} h`
+        : 'Auto-Compound: aus',
+    );
     this.out.log(`Guthaben für Gas: ${formatUnits(balance, 18)}`);
+    await this.buildView(position, meta, pool);
     if (this.state.rebalance) {
-      this.out.log(`Ein unterbrochener Rebalance wird fortgesetzt (Schritt: ${STEP_NAMES[this.state.rebalance.step]}).`);
+      this.out.log(
+        `Ein unterbrochener ${this.operationName(this.state.rebalance)} wird fortgesetzt ` +
+          `(Schritt: ${STEP_NAMES[this.state.rebalance.step]}).`,
+      );
     }
   }
 
   /** One check. Called every PRUEF_INTERVALL_SEKUNDEN. */
   async tick(): Promise<void> {
     if (this.paused) {
-      this.heartbeat(`Bot ist angehalten (${this.paused}). Nach dem Beheben der Ursache neu starten.`);
+      this.heartbeat(`Bot ist angehalten (${this.paused}). ${this.hints.paused}`);
       return;
     }
     if (this.state.rebalance) {
       if (this.cfg.testMode) {
         this.heartbeat(
-          `Ein Rebalance von Position #${this.state.rebalance.oldTokenId} ist offen (Schritt: ` +
-            `${STEP_NAMES[this.state.rebalance.step]}). Im TESTMODUS wird er nicht fortgesetzt.`,
+          `Ein ${this.operationName(this.state.rebalance)} von Position #${this.state.rebalance.oldTokenId} ist offen ` +
+            `(Schritt: ${STEP_NAMES[this.state.rebalance.step]}). ${this.hints.openInObserveMode}`,
         );
         return;
       }
@@ -213,28 +374,34 @@ export class Rebalancer {
       return;
     }
 
-    const position = await this.readPosition(BigInt(this.state.tokenId!));
-    const meta = await this.poolMeta(position.pool);
-    const pool = await this.readPool(position.pool);
+    const { position, meta, pool } = await this.observe();
+    const manual = this.manualRequested;
     if (position.liquidity === 0n) {
-      this.heartbeat(`Position #${position.tokenId} hat keine Liquidität mehr. Trage eine andere POSITION_ID ein.`);
+      this.manualRequested = false;
+      this.compoundRequested = false;
+      this.heartbeat(`Position #${position.tokenId} hat keine Liquidität mehr. ${this.hints.otherPosition}`);
       return;
     }
 
-    if (isInRange(pool.tick, position.tickLower, position.tickUpper)) {
-      if (this.state.outOfRangeSince) {
-        this.state.outOfRangeSince = undefined;
-        this.previewShown = false;
-        this.limitNotified = false;
-        this.save();
-        await this.out.notify(`Position #${position.tokenId} ist wieder im Bereich, kein Rebalance nötig.`);
+    const inRange = isInRange(pool.tick, position.tickLower, position.tickUpper);
+    if (inRange && this.state.outOfRangeSince) {
+      this.state.outOfRangeSince = undefined;
+      this.previewShown = false;
+      this.limitNotified = false;
+      this.save();
+      await this.out.notify(`Position #${position.tokenId} ist wieder im Bereich, kein Rebalance nötig.`);
+    }
+    if (inRange && !manual) {
+      if (await this.compoundDue(position, meta)) {
+        await this.compound(position, meta, pool);
+        if (this.state.rebalance) return;
       }
       this.heartbeat(`Im Bereich. ${this.describeRange(meta, pool, position.tickLower, position.tickUpper)}`);
       return;
     }
 
     const now = Date.now();
-    if (!this.state.outOfRangeSince) {
+    if (!inRange && !this.state.outOfRangeSince) {
       this.state.outOfRangeSince = now;
       this.save();
       await this.out.notify(
@@ -242,43 +409,57 @@ export class Rebalancer {
           this.describeRange(meta, pool, position.tickLower, position.tickUpper),
       );
     }
-    const waitedMinutes = (now - this.state.outOfRangeSince) / 60_000;
-    if (waitedMinutes < this.cfg.waitMinutes && !this.oneShot) {
-      this.throttledLog(
-        `Aus dem Bereich seit ${waitedMinutes.toFixed(1)} min. Rebalance nach ${this.cfg.waitMinutes} min, ` +
-          'falls der Preis nicht zurückkommt.',
-      );
-      return;
-    }
 
-    const recent = this.state.history.filter((entry) => now - entry.at < DAY_MS).length;
-    if (this.cfg.maxRebalancesPerDay > 0 && recent >= this.cfg.maxRebalancesPerDay) {
-      const message = `Tageslimit erreicht: ${recent} Rebalances in 24 h (MAX_REBALANCES_PRO_TAG). Ich warte.`;
-      if (!this.limitNotified) {
-        this.limitNotified = true;
-        await this.out.notify(message);
-      } else {
-        this.throttledLog(message);
-      }
-      return;
-    }
-
-    if (position.staked) {
-      const window = await this.penaltyWindow(position);
-      if (window && window.blocksLeft > 0n) {
-        // Unstaking inside the window forfeits the AERO earned since staking. Waiting pays off only if the
-        // rest of the window is shorter than the time the position has been staked (and earning) so far.
-        if (window.blocksLeft <= window.blocksStaked) {
-          this.throttledLog(
-            `Mindest-Stakezeit des Gauges läuft bis Block ${window.endBlock}. Vorher würden die AERO-Rewards ` +
-              'seit dem Staken verfallen, ich warte so lange.',
+    if (manual) {
+      // started by hand: no waiting time, no daily limit, the user decided
+      if (position.staked) {
+        const window = await this.penaltyWindow(position);
+        if (window && window.blocksLeft > 0n) {
+          this.out.warn(
+            `Die Mindest-Stakezeit des Gauges läuft noch bis Block ${window.endBlock}: die seit dem Staken ` +
+              'verdienten AERO-Rewards verfallen bei diesem Rebalance.',
           );
-          return;
         }
+      }
+    } else {
+      const waitedMinutes = (now - this.state.outOfRangeSince!) / 60_000;
+      if (waitedMinutes < this.cfg.waitMinutes && !this.oneShot) {
         this.throttledLog(
-          `Die Mindest-Stakezeit des Gauges (bis Block ${window.endBlock}) ist länger als die bisherige Stakezeit. ` +
-            'Warten lohnt nicht: die seit dem Staken verdienten AERO-Rewards verfallen beim Rebalance.',
+          `Aus dem Bereich seit ${waitedMinutes.toFixed(1)} min. Rebalance nach ${this.cfg.waitMinutes} min, ` +
+            'falls der Preis nicht zurückkommt.',
         );
+        return;
+      }
+
+      const recent = this.state.history.filter((entry) => !entry.kind && now - entry.at < DAY_MS).length;
+      if (this.cfg.maxRebalancesPerDay > 0 && recent >= this.cfg.maxRebalancesPerDay) {
+        const message = `Tageslimit erreicht: ${recent} Rebalances in 24 h. Ich warte.`;
+        if (!this.limitNotified) {
+          this.limitNotified = true;
+          await this.out.notify(message);
+        } else {
+          this.throttledLog(message);
+        }
+        return;
+      }
+
+      if (position.staked) {
+        const window = await this.penaltyWindow(position);
+        if (window && window.blocksLeft > 0n) {
+          // Unstaking inside the window forfeits the AERO earned since staking. Waiting pays off only if the
+          // rest of the window is shorter than the time the position has been staked (and earning) so far.
+          if (window.blocksLeft <= window.blocksStaked) {
+            this.throttledLog(
+              `Mindest-Stakezeit des Gauges läuft bis Block ${window.endBlock}. Vorher würden die AERO-Rewards ` +
+                'seit dem Staken verfallen, ich warte so lange.',
+            );
+            return;
+          }
+          this.throttledLog(
+            `Die Mindest-Stakezeit des Gauges (bis Block ${window.endBlock}) ist länger als die bisherige Stakezeit. ` +
+              'Warten lohnt nicht: die seit dem Staken verdienten AERO-Rewards verfallen beim Rebalance.',
+          );
+        }
       }
     }
 
@@ -286,10 +467,13 @@ export class Rebalancer {
       position.gauge !== ZeroAddress && (this.cfg.stake === 'ja' || (this.cfg.stake === 'auto' && position.staked));
 
     if (this.cfg.testMode) {
-      await this.preview(position, meta, pool, stakeAfter);
+      this.manualRequested = false;
+      await this.preview(position, meta, pool, stakeAfter, manual);
       return;
     }
-    if (!(await this.gasAcceptable())) return;
+    if (!(await this.gasAcceptable())) return; // a manual request stays queued
+    this.manualRequested = false;
+    this.compoundRequested = false;
 
     this.state.rebalance = {
       oldTokenId: position.tokenId.toString(),
@@ -300,17 +484,223 @@ export class Rebalancer {
       step: position.staked ? 'unstake' : 'withdraw',
       budget0: '0',
       budget1: '0',
+      manual: manual || undefined,
     };
     this.failures = 0;
     this.save();
-    await this.out.notify(`🔄 Starte Rebalance von Position #${position.tokenId} (${meta.token0.symbol}/${meta.token1.symbol}).`);
+    await this.out.notify(
+      `🔄 Starte ${manual ? 'manuellen ' : ''}Rebalance von Position #${position.tokenId} ` +
+        `(${meta.token0.symbol}/${meta.token1.symbol}). Neue Range: ${this.describeRangeSetting()}.`,
+    );
+    await this.runRebalance();
+  }
+
+  /** Reads position and price for the status only, acts on nothing (positions switched off in the app). */
+  async refresh(): Promise<void> {
+    if (!this.state.tokenId) return;
+    await this.observe();
+  }
+
+  /** Rebalance at the next check even if the position is in range. In test mode it shows the plan instead. */
+  requestRebalance(): void {
+    if (this.state.rebalance) throw new Error(`Für diese Position läuft schon ein ${this.operationName(this.state.rebalance)}.`);
+    this.manualRequested = true;
+  }
+
+  /** Compound at the next check, without waiting for the interval. */
+  requestCompound(): void {
+    if (this.state.rebalance) throw new Error(`Für diese Position läuft schon ein ${this.operationName(this.state.rebalance)}.`);
+    this.compoundRequested = true;
+  }
+
+  /** Continues after a stop caused by repeated errors or after the pause for a jumpy price. */
+  resume(): void {
+    this.paused = undefined;
+    this.failures = 0;
+    this.lastHeartbeat = 0;
+    this.lastThrottled = { message: '', at: 0 };
+    if (this.state.rebalance?.retryAt) {
+      this.state.rebalance.retryAt = undefined;
+      this.save();
+    }
+  }
+
+  get rebalanceOpen(): boolean {
+    return this.state.rebalance !== undefined;
+  }
+
+  get currentTokenId(): string | undefined {
+    return this.state.tokenId;
+  }
+
+  status(): BotStatus {
+    const rb = this.state.rebalance;
+    const meta = this.state.pool ? this.pools.get(this.state.pool) : undefined;
+    const human = (amount: string, token: TokenInfo) => Number(formatUnits(BigInt(amount), token.decimals));
+    const price = (tick: number) =>
+      meta ? humanPrice(sqrtPriceAtTick(tick), meta.token0.decimals, meta.token1.decimals) : undefined;
+    const hours = this.cfg.compoundHours;
+    const last = this.state.lastCompoundAt;
+    return {
+      tokenId: this.state.tokenId,
+      position: this.view,
+      outOfRangeSince: this.state.outOfRangeSince,
+      rebalance: rb && {
+        kind: rb.kind ?? 'rebalance',
+        step: rb.step,
+        stepName: STEP_NAMES[rb.step],
+        startedAt: rb.startedAt,
+        manual: rb.manual ?? false,
+        pendingTx: rb.pendingTx && this.chain.txLink(rb.pendingTx.hash),
+        retryAt: rb.retryAt,
+      },
+      paused: this.paused,
+      manualRequested: this.manualRequested,
+      compound: {
+        hours,
+        last,
+        next: hours > 0 && last !== undefined ? last + hours * HOUR_MS : undefined,
+        requested: this.compoundRequested,
+      },
+      leftover0: meta && human(this.state.leftover0, meta.token0),
+      leftover1: meta && human(this.state.leftover1, meta.token1),
+      gasEth: this.state.stats?.gasEth,
+      history: this.state.history
+        .slice(-30)
+        .reverse()
+        .map((entry) => ({
+          kind: entry.kind ?? 'rebalance',
+          at: entry.at,
+          oldTokenId: entry.oldTokenId,
+          newTokenId: entry.newTokenId,
+          priceLower: price(entry.tickLower),
+          priceUpper: price(entry.tickUpper),
+          manual: entry.manual ?? false,
+        })),
+    };
+  }
+
+  // ---------------------------------------------------------------- compound
+
+  /** True if fees or rewards should go back into the position now. */
+  private async compoundDue(position: PositionData, meta: PoolMeta): Promise<boolean> {
+    const manual = this.compoundRequested;
+    const now = Date.now();
+    if (!manual) {
+      if (this.cfg.compoundHours <= 0) return false;
+      if (now - (this.state.lastCompoundAt ?? 0) < this.cfg.compoundHours * HOUR_MS) return false;
+    }
+    const view = this.view!;
+    const nothing = position.staked ? !(view.rewards && view.rewards > 0) : !(view.fees0 > 0 || view.fees1 > 0);
+    if (nothing) {
+      this.compoundRequested = false;
+      this.state.lastCompoundAt = now;
+      this.save();
+      this.out.log(
+        `Compound: ${position.staked ? 'keine AERO-Rewards' : 'keine Gebühren'} zum Einzahlen, nächster Versuch in ` +
+          `${formatNumber(this.cfg.compoundHours)} h.`,
+      );
+      return false;
+    }
+    if (position.staked) {
+      const window = await this.penaltyWindow(position);
+      if (window && window.blocksLeft > 0n) {
+        if (manual) {
+          this.compoundRequested = false;
+          this.out.warn(`Compound erst nach der Mindest-Stakezeit (Block ${window.endBlock}), sonst verfallen die Rewards.`);
+        } else {
+          this.throttledLog(`Compound wartet auf das Ende der Mindest-Stakezeit (Block ${window.endBlock}).`);
+        }
+        return false;
+      }
+    }
+    if (!manual) {
+      const worth = await this.compoundWorth(position, meta);
+      if (worth && worth.value < 2 * worth.gas) {
+        this.throttledLog(
+          `Compound lohnt sich noch nicht: Erträge ca. ${formatUsd(worth.value)}, Gas ca. ${formatUsd(worth.gas)}. ` +
+            'Ich warte, bis mehr zusammengekommen ist.',
+        );
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** Dollar value of the open fees or rewards and of the gas a compound needs; undefined without prices. */
+  private async compoundWorth(position: PositionData, meta: PoolMeta): Promise<{ value: number; gas: number } | undefined> {
+    const oracle = this.oracle!;
+    const view = this.view!;
+    const weth = oracle.wethAddress;
+    const ethUsd = weth ? await oracle.usd(weth) : undefined;
+    if (ethUsd === undefined) return undefined;
+    let value: number | undefined;
+    if (position.staked) {
+      const reward = this.state.rewardToken;
+      const usd = reward ? await oracle.usd(reward) : undefined;
+      if (usd !== undefined) value = (view.rewards ?? 0) * usd;
+    } else {
+      const [usd0, usd1] = await Promise.all([oracle.usd(meta.token0.address), oracle.usd(meta.token1.address)]);
+      if (usd0 !== undefined && usd1 !== undefined) value = view.fees0 * usd0 + view.fees1 * usd1;
+    }
+    if (value === undefined) return undefined;
+    const baseFee = await this.chain.baseFee();
+    const units = position.staked ? COMPOUND_GAS_STAKED : COMPOUND_GAS_UNSTAKED;
+    const gas = Number(formatEther(units * (baseFee * 2n + parseUnits('0.01', 'gwei')))) * ethUsd;
+    return { value, gas };
+  }
+
+  private async compound(position: PositionData, meta: PoolMeta, pool: PoolView): Promise<void> {
+    const manual = this.compoundRequested;
+    const view = this.view!;
+    const what = position.staked
+      ? `${formatNumber(view.rewards ?? 0)} ${view.rewardSymbol ?? 'AERO'}-Rewards`
+      : `Gebühren ${formatNumber(view.fees0)} ${meta.token0.symbol} und ${formatNumber(view.fees1)} ${meta.token1.symbol}`;
+    if (this.cfg.testMode) {
+      this.compoundRequested = false;
+      if (this.compoundPreviewShown && !manual) return;
+      this.compoundPreviewShown = true;
+      await this.out.notify(
+        `${this.hints.observeMode}: Compound für Position #${position.tokenId} wäre fällig (${what}). ` +
+          `Ein echter Lauf würde sie wieder in die Position einzahlen. ${this.hints.goLive}`,
+      );
+      return;
+    }
+    if (!(await this.gasAcceptable())) return;
+    const [balance0, balance1] = await this.balances(meta);
+    this.compoundRequested = false;
+    this.compoundPreviewShown = false;
+    this.state.rebalance = {
+      kind: 'compound',
+      oldTokenId: position.tokenId.toString(),
+      newTokenId: position.tokenId.toString(),
+      startedAt: Date.now(),
+      pool: position.pool,
+      gauge: position.gauge,
+      stakeAfter: position.staked,
+      step: position.staked ? 'unstake' : 'collect',
+      // leftovers of earlier rebalances go into the position as well
+      budget0: min(BigInt(this.state.leftover0), balance0).toString(),
+      budget1: min(BigInt(this.state.leftover1), balance1).toString(),
+      tickLower: position.tickLower,
+      tickUpper: position.tickUpper,
+      manual: manual || undefined,
+    };
+    this.state.leftover0 = '0';
+    this.state.leftover1 = '0';
+    this.failures = 0;
+    this.save();
+    await this.out.notify(
+      `🔁 Compound von Position #${position.tokenId}: ${what} werden wieder eingezahlt ` +
+        `(${this.describeRange(meta, pool, position.tickLower, position.tickUpper)}).`,
+    );
     await this.runRebalance();
   }
 
   // ---------------------------------------------------------------- rebalance steps
 
   private async runRebalance(): Promise<void> {
-    for (let round = 0; round < 12; round++) {
+    for (let round = 0; round < 14; round++) {
       const rb = this.state.rebalance;
       if (!rb || this.paused) return;
       if (rb.retryAt) {
@@ -334,11 +724,20 @@ export class Rebalancer {
           case 'withdraw':
             await this.stepWithdraw(rb);
             break;
+          case 'collect':
+            await this.stepCollect(rb);
+            break;
+          case 'swapReward':
+            await this.stepSwapReward(rb);
+            break;
           case 'swap':
             await this.stepSwap(rb);
             break;
           case 'mint':
             await this.stepMint(rb);
+            break;
+          case 'increase':
+            await this.stepIncrease(rb);
             break;
           case 'stake':
             await this.stepStake(rb);
@@ -359,7 +758,7 @@ export class Rebalancer {
   private async stepUnstake(rb: RebalanceState): Promise<void> {
     const tokenId = BigInt(rb.oldTokenId);
     if (getAddress(await this.npm.ownerOf(tokenId)) !== rb.gauge) {
-      rb.step = 'withdraw';
+      rb.step = rb.kind === 'compound' ? (rb.rewardAmount ? 'swapReward' : 'swap') : 'withdraw';
       this.save();
       return;
     }
@@ -381,7 +780,7 @@ export class Rebalancer {
       this.save();
       await this.out.notify(
         `Position #${tokenId} ist leer, sie wurde wohl von Hand aufgelöst. Ich breche den Rebalance ab und ` +
-          'rühre die Tokens im Wallet nicht an. Trage eine neue POSITION_ID ein, wenn der Bot weitermachen soll.',
+          `rühre die Tokens im Wallet nicht an. ${this.hints.newPosition}`,
       );
       return;
     }
@@ -416,22 +815,77 @@ export class Rebalancer {
     await this.complete(rb, 'withdraw', receipt);
   }
 
+  private async stepCollect(rb: RebalanceState): Promise<void> {
+    const receipt = await this.send(rb, 'collect', 'Gebühren einsammeln', {
+      to: this.cfg.positionManager,
+      data: npmIface.encodeFunctionData('collect', [
+        { tokenId: BigInt(rb.oldTokenId), recipient: this.account, amount0Max: MAX_UINT128, amount1Max: MAX_UINT128 },
+      ]),
+    });
+    await this.complete(rb, 'collect', receipt);
+  }
+
+  /** Swaps the AERO paid out on unstake into one of the pool's tokens (best direct pool), so it is reinvested. */
+  private async stepSwapReward(rb: RebalanceState): Promise<void> {
+    const meta = await this.poolMeta(rb.pool);
+    const reward = await this.tokenInfo(getAddress(rb.rewardToken!));
+    const balance: bigint = await new Contract(reward.address, ERC20_ABI, this.chain.provider).balanceOf(this.account);
+    const amount = min(BigInt(rb.rewardAmount ?? '0'), balance);
+    const route = amount > 0n ? await this.rewardRoute(reward, amount, meta) : undefined;
+    if (!route) {
+      if (amount > 0n) {
+        await this.recordPayout(reward, amount);
+        this.out.warn(
+          `Für ${this.fmt(amount, reward)} gibt es keinen Pool zu ${meta.token0.symbol} oder ${meta.token1.symbol}. ` +
+            'Die Rewards bleiben in deinem Wallet.',
+        );
+      }
+      rb.rewardAmount = undefined;
+      rb.step = 'swap';
+      this.save();
+      return;
+    }
+    await this.ensureAllowance(rb, reward, this.cfg.swapRouter, amount, 'Router');
+    const params = {
+      tokenIn: reward.address,
+      tokenOut: route.tokenOut.address,
+      tickSpacing: route.tickSpacing,
+      recipient: this.account,
+      deadline: await this.deadline(),
+      amountIn: amount,
+      amountOutMinimum: applySlippage(route.amountOut, this.cfg.slippagePercent),
+      sqrtPriceLimitX96: 0n,
+    };
+    const label = `Tausche ${this.fmt(amount, reward)} gegen mindestens ${this.fmt(params.amountOutMinimum, route.tokenOut)}`;
+    const request = { to: this.cfg.swapRouter, data: routerIface.encodeFunctionData('exactInputSingle', [params]) };
+    const receipt = await this.sendSwap(rb, 'swapReward', label, request);
+    await this.complete(rb, 'swapReward', receipt);
+  }
+
   private async stepSwap(rb: RebalanceState): Promise<void> {
     const meta = await this.poolMeta(rb.pool);
     const pool = await this.readPool(rb.pool);
-    const old = await this.npm.positions(BigInt(rb.oldTokenId));
-    const width = this.cfg.rangeWidthPercent
-      ? widthTicksFromPercent(this.cfg.rangeWidthPercent, meta.tickSpacing)
-      : Number(old.tickUpper) - Number(old.tickLower);
-    const range = computeRange(pool.tick, meta.tickSpacing, width);
-    rb.tickLower = range.tickLower;
-    rb.tickUpper = range.tickUpper;
-    this.save();
+    let range: { tickLower: number; tickUpper: number };
+    if (rb.kind === 'compound') {
+      range = { tickLower: rb.tickLower!, tickUpper: rb.tickUpper! };
+    } else {
+      const old = await this.npm.positions(BigInt(rb.oldTokenId));
+      range = this.targetRange(pool.tick, meta, Number(old.tickLower), Number(old.tickUpper));
+      rb.tickLower = range.tickLower;
+      rb.tickUpper = range.tickUpper;
+      this.save();
+    }
+    const next: Step = rb.kind === 'compound' ? 'increase' : 'mint';
+    if (BigInt(rb.budget0) === 0n && BigInt(rb.budget1) === 0n) {
+      rb.step = next;
+      this.save();
+      return;
+    }
 
     const swap = await this.planSwap(meta, pool, range.tickLower, range.tickUpper, BigInt(rb.budget0), BigInt(rb.budget1));
     if (!swap) {
       this.out.log('Kein Swap nötig, das Verhältnis passt schon.');
-      rb.step = 'mint';
+      rb.step = next;
       this.save();
       return;
     }
@@ -453,18 +907,22 @@ export class Rebalancer {
     params.amountOutMinimum = applySlippage(expectedOut, this.cfg.slippagePercent);
     const label = `Tausche ${this.fmt(swap.amountIn, tokenIn)} gegen mindestens ${this.fmt(params.amountOutMinimum, tokenOut)}`;
     const request = { to: this.cfg.swapRouter, data: routerIface.encodeFunctionData('exactInputSingle', [params]) };
-    let receipt: TransactionReceipt;
+    const receipt = await this.sendSwap(rb, 'swap', label, request);
+    await this.complete(rb, 'swap', receipt);
+  }
+
+  /** Swaps go out with the minimal priority fee first (MEV tax); a node that refuses gets the usual fee. */
+  private async sendSwap(rb: RebalanceState, kind: TxKind, label: string, request: TransactionRequest) {
     try {
-      receipt = await this.send(rb, 'swap', label, request, rb.normalSwapTip ? undefined : this.swapPriorityFee());
+      return await this.send(rb, kind, label, request, rb.normalSwapTip ? undefined : this.swapPriorityFee());
     } catch (error) {
       if (rb.pendingTx || rb.normalSwapTip || !/underpriced|tip too low|fee too low|priority fee/i.test(describeError(error))) {
         throw error;
       }
       this.out.warn('Die Node nimmt den Swap mit minimaler Priority-Fee nicht an. Ich sende ihn mit der üblichen Fee.');
       rb.normalSwapTip = true;
-      receipt = await this.send(rb, 'swap', label, request);
+      return await this.send(rb, kind, label, request);
     }
-    await this.complete(rb, 'swap', receipt);
   }
 
   private async stepMint(rb: RebalanceState): Promise<void> {
@@ -479,7 +937,7 @@ export class Rebalancer {
         this.save();
         await this.out.notify(
           'Der Preis springt ständig aus dem neuen Bereich. Ich warte 15 Minuten und plane dann neu ' +
-            '(die Tokens liegen so lange im Wallet). Passiert das oft, wähle eine größere RANGE_BREITE_PROZENT.',
+            `(die Tokens liegen so lange im Wallet). Passiert das oft, ${this.hints.widerRange}.`,
         );
         return;
       }
@@ -519,6 +977,58 @@ export class Rebalancer {
     await this.complete(rb, 'mint', receipt);
   }
 
+  /** Compound: pays the budget into the existing position. */
+  private async stepIncrease(rb: RebalanceState): Promise<void> {
+    const meta = await this.poolMeta(rb.pool);
+    const [balance0, balance1] = await this.balances(meta);
+    const amount0 = min(BigInt(rb.budget0), balance0);
+    const amount1 = min(BigInt(rb.budget1), balance1);
+    const tokenId = BigInt(rb.oldTokenId);
+    const params = {
+      tokenId,
+      amount0Desired: amount0,
+      amount1Desired: amount1,
+      amount0Min: 0n,
+      amount1Min: 0n,
+      deadline: await this.deadline(),
+    };
+    let expected: { amount0: bigint; amount1: bigint } | undefined;
+    if (amount0 > 0n || amount1 > 0n) {
+      await this.ensureAllowance(rb, meta.token0, this.cfg.positionManager, amount0, 'Position-Manager');
+      await this.ensureAllowance(rb, meta.token1, this.cfg.positionManager, amount1, 'Position-Manager');
+      try {
+        expected = await this.npm.increaseLiquidity.staticCall(params, { from: this.account });
+      } catch (error) {
+        const pool = await this.readPool(rb.pool);
+        if (isInRange(pool.tick, rb.tickLower!, rb.tickUpper!)) throw error;
+        // the price left the range meanwhile and the tokens do not fit: the rebalance will use them
+        this.out.warn('Der Preis hat den Bereich verlassen, die Tokens bleiben für den Rebalance im Wallet.');
+      }
+    }
+    if (!expected) {
+      this.state.leftover0 = (BigInt(this.state.leftover0) + BigInt(rb.budget0)).toString();
+      this.state.leftover1 = (BigInt(this.state.leftover1) + BigInt(rb.budget1)).toString();
+      rb.budget0 = '0';
+      rb.budget1 = '0';
+      if (rb.stakeAfter) {
+        rb.step = 'stake';
+        this.save();
+        return;
+      }
+      await this.finish(rb, false);
+      return;
+    }
+    params.amount0Min = applySlippage(expected.amount0, this.cfg.slippagePercent);
+    params.amount1Min = applySlippage(expected.amount1, this.cfg.slippagePercent);
+    const receipt = await this.send(
+      rb,
+      'increase',
+      `In Position #${tokenId} einzahlen: ${this.fmt(expected.amount0, meta.token0)} und ${this.fmt(expected.amount1, meta.token1)}`,
+      { to: this.cfg.positionManager, data: npmIface.encodeFunctionData('increaseLiquidity', [params]) },
+    );
+    await this.complete(rb, 'increase', receipt);
+  }
+
   private async stepStake(rb: RebalanceState): Promise<void> {
     const tokenId = BigInt(rb.newTokenId!);
     if (getAddress(await this.npm.ownerOf(tokenId)) === rb.gauge) {
@@ -526,13 +1036,13 @@ export class Rebalancer {
       return;
     }
     if (getAddress(await this.npm.getApproved(tokenId)) !== rb.gauge) {
-      const approval = await this.send(rb, 'approve', 'Neue Position für das Gauge freigeben', {
+      const approval = await this.send(rb, 'approve', 'Position für das Gauge freigeben', {
         to: this.cfg.positionManager,
         data: npmIface.encodeFunctionData('approve', [rb.gauge, tokenId]),
       });
       await this.complete(rb, 'approve', approval);
     }
-    const receipt = await this.send(rb, 'stake', 'Neue Position im Gauge staken', {
+    const receipt = await this.send(rb, 'stake', 'Position im Gauge staken', {
       to: rb.gauge,
       data: gaugeIface.encodeFunctionData('deposit', [tokenId]),
     });
@@ -544,16 +1054,27 @@ export class Rebalancer {
     const meta = await this.poolMeta(rb.pool);
     const token0 = meta.token0.address;
     const token1 = meta.token1.address;
+    await this.recordGas(receipt);
     switch (kind) {
       case 'approve':
         rb.pendingTx = undefined;
         break;
       case 'unstake': {
-        // fees still owed to the NFT are paid out on unstake; AERO rewards are not counted
+        // fees still owed to the NFT are paid out on unstake, rewards come from elsewhere (minted by the voter)
         rb.pendingTx = undefined;
         rb.budget0 = (BigInt(rb.budget0) + netTokenFlow(receipt, token0, this.account, rb.pool)).toString();
         rb.budget1 = (BigInt(rb.budget1) + netTokenFlow(receipt, token1, this.account, rb.pool)).toString();
-        rb.step = 'withdraw';
+        for (const [token, amount] of incomingTransfers(receipt, this.account, [rb.pool])) {
+          this.state.rewardToken = token;
+          if (token === token0) rb.budget0 = (BigInt(rb.budget0) + amount).toString();
+          else if (token === token1) rb.budget1 = (BigInt(rb.budget1) + amount).toString();
+          else {
+            rb.rewardToken = token;
+            rb.rewardAmount = (BigInt(rb.rewardAmount ?? '0') + amount).toString();
+            this.out.log(`AERO-Rewards erhalten: ${this.fmt(amount, await this.tokenInfo(token))}`);
+          }
+        }
+        rb.step = rb.kind === 'compound' ? (rb.rewardAmount ? 'swapReward' : 'swap') : 'withdraw';
         break;
       }
       case 'withdraw': {
@@ -565,13 +1086,34 @@ export class Rebalancer {
         this.out.log(`Abgezogen: ${this.fmt(got0, meta.token0)} und ${this.fmt(got1, meta.token1)}`);
         return;
       }
+      case 'collect': {
+        const got0 = netTokenFlow(receipt, token0, this.account, rb.pool);
+        const got1 = netTokenFlow(receipt, token1, this.account, rb.pool);
+        rb.pendingTx = undefined;
+        rb.budget0 = (BigInt(rb.budget0) + got0).toString();
+        rb.budget1 = (BigInt(rb.budget1) + got1).toString();
+        rb.step = 'swap';
+        this.out.log(`Gebühren eingesammelt: ${this.fmt(got0, meta.token0)} und ${this.fmt(got1, meta.token1)}`);
+        break;
+      }
+      case 'swapReward': {
+        const delta0 = netTokenFlow(receipt, token0, this.account);
+        const delta1 = netTokenFlow(receipt, token1, this.account);
+        rb.pendingTx = undefined;
+        rb.budget0 = (BigInt(rb.budget0) + max0(delta0)).toString();
+        rb.budget1 = (BigInt(rb.budget1) + max0(delta1)).toString();
+        rb.rewardAmount = undefined;
+        rb.step = 'swap';
+        this.out.log(`AERO getauscht: ${this.fmtSigned(delta0, meta.token0)}, ${this.fmtSigned(delta1, meta.token1)}`);
+        break;
+      }
       case 'swap': {
         const delta0 = netTokenFlow(receipt, token0, this.account);
         const delta1 = netTokenFlow(receipt, token1, this.account);
         rb.pendingTx = undefined;
         rb.budget0 = max0(BigInt(rb.budget0) + delta0).toString();
         rb.budget1 = max0(BigInt(rb.budget1) + delta1).toString();
-        rb.step = 'mint';
+        rb.step = rb.kind === 'compound' ? 'increase' : 'mint';
         this.out.log(`Getauscht: ${this.fmtSigned(delta0, meta.token0)}, ${this.fmtSigned(delta1, meta.token1)}`);
         break;
       }
@@ -594,6 +1136,22 @@ export class Rebalancer {
         rb.step = 'stake';
         break;
       }
+      case 'increase': {
+        const used0 = -netTokenFlow(receipt, token0, this.account);
+        const used1 = -netTokenFlow(receipt, token1, this.account);
+        rb.pendingTx = undefined;
+        this.state.leftover0 = (BigInt(this.state.leftover0) + max0(BigInt(rb.budget0) - used0)).toString();
+        this.state.leftover1 = (BigInt(this.state.leftover1) + max0(BigInt(rb.budget1) - used1)).toString();
+        rb.budget0 = '0';
+        rb.budget1 = '0';
+        this.out.log(`Eingezahlt: ${this.fmt(used0, meta.token0)} und ${this.fmt(used1, meta.token1)}`);
+        if (!rb.stakeAfter) {
+          await this.finish(rb, false);
+          return;
+        }
+        rb.step = 'stake';
+        break;
+      }
       case 'stake':
         rb.pendingTx = undefined;
         await this.finish(rb, true);
@@ -608,24 +1166,44 @@ export class Rebalancer {
     rb.budget1 = min(BigInt(rb.budget1) + got1 + BigInt(this.state.leftover1), balance1).toString();
     this.state.leftover0 = '0';
     this.state.leftover1 = '0';
-    rb.step = 'swap';
+    rb.step = rb.rewardAmount ? 'swapReward' : 'swap';
     this.save();
   }
 
   private async finish(rb: RebalanceState, staked: boolean): Promise<void> {
     const meta = await this.poolMeta(rb.pool);
     const newTokenId = rb.newTokenId!;
+    const now = Date.now();
     this.state.history = [
       ...this.state.history,
-      { at: Date.now(), oldTokenId: rb.oldTokenId, newTokenId, tickLower: rb.tickLower!, tickUpper: rb.tickUpper! },
-    ].slice(-50);
+      {
+        kind: rb.kind,
+        at: now,
+        oldTokenId: rb.oldTokenId,
+        newTokenId,
+        tickLower: rb.tickLower!,
+        tickUpper: rb.tickUpper!,
+        manual: rb.manual,
+      },
+    ].slice(-100);
     this.state.tokenId = newTokenId;
     this.state.rebalance = undefined;
-    this.state.outOfRangeSince = undefined;
-    this.previewShown = false;
-    this.limitNotified = false;
+    // a rebalance reinvests fees and rewards as well
+    this.state.lastCompoundAt = now;
+    if (rb.kind !== 'compound') {
+      this.state.outOfRangeSince = undefined;
+      this.previewShown = false;
+      this.limitNotified = false;
+    }
     this.save();
     const rest = `${this.fmt(BigInt(this.state.leftover0), meta.token0)} und ${this.fmt(BigInt(this.state.leftover1), meta.token1)}`;
+    if (rb.kind === 'compound') {
+      await this.out.notify(
+        `✅ Compound fertig: Position #${newTokenId}${staked ? ' (gestaked)' : ''} ist aufgestockt. ` +
+          `Rest im Wallet: ${rest}.`,
+      );
+      return;
+    }
     await this.out.notify(
       `✅ Rebalance fertig. Neue Position #${newTokenId}${staked ? ' (gestaked)' : ''}: ` +
         `${this.describeTicks(meta, rb.tickLower!, rb.tickUpper!)}. Rest im Wallet für den nächsten Rebalance: ${rest}.`,
@@ -637,7 +1215,7 @@ export class Rebalancer {
     const message = describeError(error);
     if (rb.step === 'stake' && this.failures >= 3) {
       await this.out.notify(
-        `Staking der neuen Position klappt nicht (${message}). Sie bleibt ungestaked und verdient Handelsgebühren; ` +
+        `Staking der Position klappt nicht (${message}). Sie bleibt ungestaked und verdient Handelsgebühren; ` +
           'du kannst sie auf aero.xyz selbst staken.',
       );
       await this.finish(rb, false);
@@ -646,8 +1224,8 @@ export class Rebalancer {
     if (this.failures >= MAX_FAILURES) {
       this.paused = `${this.failures} Fehler beim Schritt „${STEP_NAMES[rb.step]}“`;
       await this.out.notify(
-        `❌ Rebalance angehalten: ${this.paused}. Letzter Fehler: ${message}. Die Tokens liegen in deinem Wallet ` +
-          'bzw. noch in der Position. Behebe die Ursache und starte den Bot neu, er macht an derselben Stelle weiter.',
+        `❌ ${this.operationName(rb)} angehalten: ${this.paused}. Letzter Fehler: ${message}. Die Tokens liegen in deinem ` +
+          `Wallet bzw. noch in der Position. ${this.hints.resume}`,
       );
       return;
     }
@@ -672,7 +1250,7 @@ export class Rebalancer {
       case 'dropped':
         rb.pendingTx = undefined;
         // a swap with the minimal priority fee that never got in (busy chain): next time with the normal fee
-        if (pending.kind === 'swap') rb.normalSwapTip = true;
+        if (pending.kind === 'swap' || pending.kind === 'swapReward') rb.normalSwapTip = true;
         this.save();
         this.out.warn(`Transaktion ${pending.hash} wurde nicht ausgeführt. Ich sende den Schritt neu.`);
         return true;
@@ -775,7 +1353,7 @@ export class Rebalancer {
     let quoted: bigint | undefined;
     for (let round = 0; round < 4; round++) {
       if (isDust(amountIn)) return null;
-      const quote = await this.quote(meta, plan.zeroForOne, amountIn);
+      const quote = await this.quote(meta.address, plan.zeroForOne ? meta.token0.address : meta.token1.address, amountIn);
       if (!quote) return { zeroForOne: plan.zeroForOne, amountIn };
       quoted = quote.amountOut;
       const next = refineSwap(
@@ -794,18 +1372,47 @@ export class Rebalancer {
       quoted = undefined;
     }
     if (isDust(amountIn)) return null;
-    if (quoted === undefined) quoted = (await this.quote(meta, plan.zeroForOne, amountIn))?.amountOut;
+    if (quoted === undefined) {
+      quoted = (await this.quote(meta.address, plan.zeroForOne ? meta.token0.address : meta.token1.address, amountIn))
+        ?.amountOut;
+    }
     return { zeroForOne: plan.zeroForOne, amountIn, amountOut: quoted };
   }
 
-  private async quote(
+  /** Best direct pool from the reward token to token0 or token1, compared by value in token1. */
+  private async rewardRoute(
+    reward: TokenInfo,
+    amount: bigint,
     meta: PoolMeta,
-    zeroForOne: boolean,
+  ): Promise<{ tokenOut: TokenInfo; tickSpacing: number; amountOut: bigint } | undefined> {
+    const pool = await this.readPool(meta.address);
+    const sqrtP = sqrtPriceX96ToNumber(pool.sqrtPriceX96);
+    let best: { tokenOut: TokenInfo; tickSpacing: number; amountOut: bigint; value: number } | undefined;
+    for (const tokenOut of [meta.token0, meta.token1]) {
+      for (const tickSpacing of await this.tickSpacings()) {
+        const address = getAddress(await this.factory!.getPool(reward.address, tokenOut.address, tickSpacing));
+        if (address === ZeroAddress) continue;
+        const quote = await this.quote(address, reward.address, amount);
+        if (!quote || quote.amountOut === 0n) continue;
+        const value = tokenOut === meta.token1 ? Number(quote.amountOut) : Number(quote.amountOut) * sqrtP * sqrtP;
+        if (!best || value > best.value) best = { tokenOut, tickSpacing, amountOut: quote.amountOut, value };
+      }
+    }
+    return best;
+  }
+
+  private async tickSpacings(): Promise<number[]> {
+    this.spacings ??= ((await this.factory!.tickSpacings()) as bigint[]).map(Number);
+    return this.spacings;
+  }
+
+  private async quote(
+    pool: string,
+    tokenIn: string,
     amountIn: bigint,
   ): Promise<{ amountOut: bigint; sqrtPriceX96After: bigint } | undefined> {
-    const tokenIn = zeroForOne ? meta.token0.address : meta.token1.address;
     try {
-      const result = await this.quoter.quoteExactInputSingleV3.staticCall(meta.address, tokenIn, amountIn, 0n, {
+      const result = await this.quoter.quoteExactInputSingleV3.staticCall(pool, tokenIn, amountIn, 0n, {
         from: this.account,
       });
       return { amountOut: result.amountOut, sqrtPriceX96After: result.sqrtPriceX96After };
@@ -820,20 +1427,28 @@ export class Rebalancer {
 
   // ---------------------------------------------------------------- test mode
 
-  private async preview(position: PositionView, meta: PoolMeta, pool: PoolView, stakeAfter: boolean): Promise<void> {
-    if (this.previewShown) {
-      this.throttledLog('TESTMODUS: Ein Rebalance wäre jetzt fällig (Details siehe oben).');
+  private async preview(
+    position: PositionData,
+    meta: PoolMeta,
+    pool: PoolView,
+    stakeAfter: boolean,
+    manual: boolean,
+  ): Promise<void> {
+    if (this.previewShown && !manual) {
+      this.throttledLog(`${this.hints.observeMode}: Ein Rebalance wäre jetzt fällig (Details siehe oben).`);
       return;
     }
-    this.previewShown = true;
-    const amounts = amountsOutOfRange(Number(position.liquidity), pool.tick, position.tickLower, position.tickUpper);
+    if (!manual) this.previewShown = true;
+    const amounts = amountsForLiquidity(
+      Number(position.liquidity),
+      sqrtPriceX96ToNumber(pool.sqrtPriceX96),
+      sqrtPriceAtTick(position.tickLower),
+      sqrtPriceAtTick(position.tickUpper),
+    );
     const limit = 1n << 255n;
     const budget0 = toBigIntFloor(amounts.amount0, limit) + position.tokensOwed0 + BigInt(this.state.leftover0);
     const budget1 = toBigIntFloor(amounts.amount1, limit) + position.tokensOwed1 + BigInt(this.state.leftover1);
-    const width = this.cfg.rangeWidthPercent
-      ? widthTicksFromPercent(this.cfg.rangeWidthPercent, meta.tickSpacing)
-      : position.tickUpper - position.tickLower;
-    const range = computeRange(pool.tick, meta.tickSpacing, width);
+    const range = this.targetRange(pool.tick, meta, position.tickLower, position.tickUpper);
     let swapText = 'kein Swap nötig';
     try {
       const swap = await this.planSwap(meta, pool, range.tickLower, range.tickUpper, budget0, budget1);
@@ -849,18 +1464,213 @@ export class Rebalancer {
     const steps = [
       position.staked ? 'Position aus dem Gauge holen (AERO-Rewards gehen an dein Wallet)' : undefined,
       `Liquidität abziehen: ca. ${this.fmt(budget0, meta.token0)} und ${this.fmt(budget1, meta.token1)}`,
+      position.staked ? 'AERO-Rewards in die Pool-Tokens tauschen' : undefined,
       `tauschen: ${swapText}`,
-      `neue Position anlegen: ${this.describeTicks(meta, range.tickLower, range.tickUpper)}`,
+      `neue Position anlegen: ${this.describeTicks(meta, range.tickLower, range.tickUpper)} ` +
+        `(${this.describeRangeSetting()})`,
       stakeAfter ? 'neue Position im Gauge staken' : undefined,
     ].filter((step): step is string => step !== undefined);
+    const headline = manual
+      ? `${this.hints.observeMode}: Vorschau für Position #${position.tokenId}, es wird nichts gesendet.`
+      : `${this.hints.observeMode}: Position #${position.tokenId} ist ` +
+        `${this.oneShot ? '' : `seit über ${this.cfg.waitMinutes} min `}aus dem Bereich.`;
     await this.out.notify(
       [
-        `TESTMODUS: Position #${position.tokenId} ist ${this.oneShot ? '' : `seit über ${this.cfg.waitMinutes} min `}` +
-          'aus dem Bereich. Ein echter Lauf würde jetzt:',
+        `${headline} Ein echter Lauf würde jetzt:`,
         ...steps.map((step, index) => `  ${index + 1}. ${step}`),
-        'Mit TESTMODUS=nein in der .env führt der Bot das wirklich aus.',
+        this.hints.goLive,
       ].join('\n'),
     );
+  }
+
+  // ---------------------------------------------------------------- range
+
+  /** Range for a new position at `tick`: the manual setting, otherwise the ±percent of the start position. */
+  private targetRange(
+    tick: number,
+    meta: PoolMeta,
+    fallbackLower: number,
+    fallbackUpper: number,
+  ): { tickLower: number; tickUpper: number } {
+    const { below, above } = this.rangePercents(fallbackLower, fallbackUpper);
+    return rangeFromPercent(tick, meta.tickSpacing, below, above);
+  }
+
+  private rangePercents(fallbackLower: number, fallbackUpper: number): { below: number; above: number } {
+    const manual = this.cfg.range;
+    if (manual) return manual;
+    const percent = this.state.start?.percent ?? symmetricPercent(fallbackLower, fallbackUpper);
+    return { below: percent, above: percent };
+  }
+
+  private describeRangeSetting(): string {
+    const manual = this.cfg.range;
+    if (manual) return `manuell, −${formatNumber(manual.below)} % / +${formatNumber(manual.above)} % um den Preis`;
+    const percent = this.state.start?.percent;
+    if (percent === undefined) return 'wie die alte Position';
+    return `wie beim Start, ±${formatNumber(percent)} % um den Preis`;
+  }
+
+  // ---------------------------------------------------------------- status for the app
+
+  private async observe(): Promise<{ position: PositionData; meta: PoolMeta; pool: PoolView }> {
+    const position = await this.readPosition(BigInt(this.state.tokenId!));
+    const meta = await this.poolMeta(position.pool);
+    const pool = await this.readPool(position.pool);
+    await this.buildView(position, meta, pool);
+    return { position, meta, pool };
+  }
+
+  private async buildView(position: PositionData, meta: PoolMeta, pool: PoolView): Promise<void> {
+    const sqrtP = sqrtPriceX96ToNumber(pool.sqrtPriceX96);
+    const amounts = amountsForLiquidity(
+      Number(position.liquidity),
+      sqrtP,
+      sqrtPriceAtTick(position.tickLower),
+      sqrtPriceAtTick(position.tickUpper),
+    );
+    const dec0 = meta.token0.decimals;
+    const dec1 = meta.token1.decimals;
+    const amount0 = amounts.amount0 / 10 ** dec0;
+    const amount1 = amounts.amount1 / 10 ** dec1;
+    const price = humanPrice(sqrtP, dec0, dec1);
+    const rangeView = (tickLower: number, tickUpper: number): RangeView => ({
+      tickLower,
+      tickUpper,
+      priceLower: humanPrice(sqrtPriceAtTick(tickLower), dec0, dec1),
+      priceUpper: humanPrice(sqrtPriceAtTick(tickUpper), dec0, dec1),
+      widthPercent: rangeWidthPercent(tickLower, tickUpper),
+    });
+
+    let fees0 = 0;
+    let fees1 = 0;
+    if (!position.staked && position.liquidity > 0n && position.owner === this.account) {
+      try {
+        const owed = await this.npm.collect.staticCall(
+          { tokenId: position.tokenId, recipient: this.account, amount0Max: MAX_UINT128, amount1Max: MAX_UINT128 },
+          { from: this.account },
+        );
+        fees0 = Number(formatUnits(owed.amount0, dec0));
+        fees1 = Number(formatUnits(owed.amount1, dec1));
+      } catch {
+        // not essential for the status
+      }
+    }
+    let rewards: number | undefined;
+    let rewardSymbol: string | undefined;
+    let penaltyEndBlock: string | undefined;
+    const reward = this.state.rewardToken ? await this.tokenInfo(this.state.rewardToken) : undefined;
+    if (position.staked) {
+      try {
+        const gauge = new Contract(position.gauge, GAUGE_ABI, this.chain.provider);
+        rewards = Number(formatUnits(await gauge.earned(this.account, [position.tokenId]), reward?.decimals ?? 18));
+        rewardSymbol = reward?.symbol ?? 'AERO';
+      } catch {
+        // not essential for the status
+      }
+      const window = await this.penaltyWindow(position, true);
+      if (window && window.blocksLeft > 0n) penaltyEndBlock = window.endBlock.toString();
+    }
+
+    // value for profit and loss: position, open fees and rewards, leftovers in the wallet
+    const now = Date.now();
+    const stats = this.state.stats;
+    const left0 = Number(formatUnits(BigInt(this.state.leftover0), dec0));
+    const left1 = Number(formatUnits(BigInt(this.state.leftover1), dec1));
+    const total0 = amount0 + fees0 + left0;
+    const total1 = amount1 + fees1 + left1;
+    let totalValue: number | undefined;
+    let pnl: PnlValue[] | undefined;
+    if (stats) {
+      if (stats.unit === 'USD') {
+        const [usd0, usd1] = await Promise.all([this.oracle!.usd(meta.token0.address), this.oracle!.usd(meta.token1.address)]);
+        if (usd0 !== undefined && usd1 !== undefined) {
+          totalValue = total0 * usd0 + total1 * usd1;
+          const rewardUsd = rewards && reward ? await this.oracle!.usd(reward.address) : undefined;
+          if (rewards && rewardUsd !== undefined) totalValue += rewards * rewardUsd;
+        }
+      } else {
+        totalValue = total0 * price + total1;
+      }
+      const busy = this.state.rebalance !== undefined || position.liquidity === 0n;
+      if (totalValue !== undefined && !busy) {
+        const count = stats.samples.length;
+        addSample(stats, totalValue, now);
+        if (stats.samples.length !== count || stats.samples.at(-1)?.t === now) this.save();
+        pnl = profitAndLoss(stats, totalValue, now);
+      }
+    }
+
+    const start = this.state.start;
+    const percents = this.rangePercents(position.tickLower, position.tickUpper);
+    const next = rangeFromPercent(pool.tick, meta.tickSpacing, percents.below, percents.above);
+    this.view = {
+      tokenId: position.tokenId.toString(),
+      pool: position.pool,
+      token0: meta.token0.symbol,
+      token1: meta.token1.symbol,
+      tickSpacing: meta.tickSpacing,
+      price,
+      range: rangeView(position.tickLower, position.tickUpper),
+      inRange: isInRange(pool.tick, position.tickLower, position.tickUpper),
+      empty: position.liquidity === 0n,
+      staked: position.staked,
+      hasGauge: position.gauge !== ZeroAddress,
+      amount0,
+      amount1,
+      fees0,
+      fees1,
+      value: (amount0 + fees0) * price + amount1 + fees1,
+      rewards,
+      rewardSymbol,
+      start: start && {
+        ...rangeView(start.tickLower, start.tickUpper),
+        percent: start.percent ?? symmetricPercent(start.tickLower, start.tickUpper),
+      },
+      next: { ...rangeView(next.tickLower, next.tickUpper), manual: this.cfg.range !== undefined, ...percents },
+      penaltyEndBlock,
+      totalValue,
+      unit: stats?.unit,
+      pnl,
+      updatedAt: now,
+    };
+  }
+
+  /** Gas of a confirmed transaction (plus the L1 data fee on OP-stack chains) for profit and loss. */
+  private async recordGas(receipt: TransactionReceipt): Promise<void> {
+    const stats = this.state.stats;
+    // a step that failed after its transaction was confirmed processes the same receipt again
+    if (!stats || this.gasRecorded.has(receipt.hash)) return;
+    this.gasRecorded.add(receipt.hash);
+    if (this.gasRecorded.size > 50) this.gasRecorded.delete(this.gasRecorded.values().next().value!);
+    let wei = receipt.gasUsed * receipt.gasPrice;
+    try {
+      const raw = (await this.chain.provider.send('eth_getTransactionReceipt', [receipt.hash])) as { l1Fee?: string } | null;
+      if (raw?.l1Fee) wei += BigInt(raw.l1Fee);
+    } catch {
+      // the L1 fee is small; without it the gas is a little too low
+    }
+    const eth = Number(formatEther(wei));
+    stats.gasEth += eth;
+    const ethInUnit = await this.ethInUnit();
+    if (ethInUnit !== undefined) stats.gas += eth * ethInUnit;
+  }
+
+  /** Rewards that stay in the wallet count as paid out (they leave the position). */
+  private async recordPayout(token: TokenInfo, amount: bigint): Promise<void> {
+    const stats = this.state.stats;
+    if (!stats || stats.unit !== 'USD') return;
+    const usd = await this.oracle!.usd(token.address);
+    if (usd !== undefined) stats.payout += Number(formatUnits(amount, token.decimals)) * usd;
+  }
+
+  private async ethInUnit(): Promise<number | undefined> {
+    const oracle = this.oracle!;
+    const weth = oracle.wethAddress;
+    if (!weth || !this.state.stats) return undefined;
+    if (this.state.stats.unit === 'USD') return oracle.usd(weth);
+    const meta = this.state.pool ? this.pools.get(this.state.pool) : undefined;
+    return meta?.token1.address === weth ? 1 : undefined;
   }
 
   // ---------------------------------------------------------------- reading
@@ -897,7 +1707,7 @@ export class Rebalancer {
     );
   }
 
-  private async readPosition(tokenId: bigint): Promise<PositionView> {
+  private async readPosition(tokenId: bigint): Promise<PositionData> {
     let position;
     try {
       position = await this.npm.positions(tokenId);
@@ -925,7 +1735,7 @@ export class Rebalancer {
     };
   }
 
-  private async assertOwnership(position: PositionView): Promise<void> {
+  private async assertOwnership(position: PositionData): Promise<void> {
     if (position.owner === this.account) return;
     if (position.staked) {
       const gauge = new Contract(position.gauge, GAUGE_ABI, this.chain.provider);
@@ -978,7 +1788,8 @@ export class Rebalancer {
 
   /** Minimum stake time of the gauge (unstaking earlier forfeits the AERO earned since staking). */
   private async penaltyWindow(
-    position: PositionView,
+    position: PositionData,
+    quiet = false,
   ): Promise<{ blocksLeft: bigint; blocksStaked: bigint; endBlock: bigint } | undefined> {
     try {
       const provider = this.chain.provider;
@@ -994,7 +1805,7 @@ export class Rebalancer {
       const now = BigInt(blockNumber);
       return { blocksLeft: now < endBlock ? endBlock - now : 0n, blocksStaked: now - BigInt(depositBlock), endBlock };
     } catch (error) {
-      this.out.warn(`Mindest-Stakezeit konnte nicht geprüft werden: ${describeError(error)}`);
+      if (!quiet) this.out.warn(`Mindest-Stakezeit konnte nicht geprüft werden: ${describeError(error)}`);
       return undefined;
     }
   }
@@ -1003,7 +1814,7 @@ export class Rebalancer {
     if (this.cfg.maxGasGwei <= 0) return true;
     const baseFee = await this.chain.baseFee();
     if (baseFee <= parseUnits(this.cfg.maxGasGwei.toFixed(9), 'gwei')) return true;
-    this.throttledLog(`Gas gerade zu teuer (${formatUnits(baseFee, 'gwei')} gwei > MAX_GASPREIS_GWEI). Ich warte.`);
+    this.throttledLog(`Gas gerade zu teuer (${formatUnits(baseFee, 'gwei')} gwei, Grenze ${this.cfg.maxGasGwei} gwei). Ich warte.`);
     return false;
   }
 
@@ -1023,6 +1834,10 @@ export class Rebalancer {
   }
 
   // ---------------------------------------------------------------- output
+
+  private operationName(rb: RebalanceState): string {
+    return rb.kind === 'compound' ? 'Compound' : 'Rebalance';
+  }
 
   private describeRange(meta: PoolMeta, pool: PoolView, tickLower: number, tickUpper: number): string {
     const price = humanPrice(sqrtPriceX96ToNumber(pool.sqrtPriceX96), meta.token0.decimals, meta.token1.decimals);
@@ -1063,6 +1878,14 @@ export class Rebalancer {
 
 function formatPrice(value: number): string {
   return value.toLocaleString('de-DE', { maximumSignificantDigits: 6 });
+}
+
+function formatNumber(value: number): string {
+  return value.toLocaleString('de-DE', { maximumFractionDigits: 2 });
+}
+
+function formatUsd(value: number): string {
+  return `${value.toLocaleString('de-DE', { maximumFractionDigits: 2, minimumFractionDigits: 2 })} $`;
 }
 
 function formatAmount(amount: bigint, decimals: number): string {

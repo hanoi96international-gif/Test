@@ -1,6 +1,4 @@
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-
-export type Step = 'unstake' | 'withdraw' | 'swap' | 'mint' | 'stake';
+export type Step = 'unstake' | 'withdraw' | 'collect' | 'swapReward' | 'swap' | 'mint' | 'increase' | 'stake';
 export type TxKind = Step | 'approve';
 
 /** A signed transaction whose outcome is not processed yet. Stored before it is broadcast. */
@@ -15,7 +13,10 @@ export interface PendingTx {
   cancelSentAt?: number;
 }
 
+/** A rebalance (new position in a new range) or a compound (fees and rewards back into the same position). */
 export interface RebalanceState {
+  /** Absent: rebalance. */
+  kind?: 'compound';
   oldTokenId: string;
   startedAt: number;
   pool: string;
@@ -35,14 +36,45 @@ export interface RebalanceState {
   normalSwapTip?: boolean;
   newTokenId?: string;
   pendingTx?: PendingTx;
+  /** Started by hand (button in the app), not because the price left the range. */
+  manual?: boolean;
+  /** Reward token (AERO) paid out on unstake that is still to be swapped into the pool's tokens. */
+  rewardToken?: string;
+  rewardAmount?: string;
 }
 
 export interface HistoryEntry {
+  kind?: 'compound';
   at: number;
   oldTokenId: string;
   newTokenId: string;
   tickLower: number;
   tickUpper: number;
+  manual?: boolean;
+}
+
+/** The position the bot took over. Rebalances keep its ±percent unless a manual range is set. */
+export interface StartRange {
+  tokenId: string;
+  tickLower: number;
+  tickUpper: number;
+  at: number;
+  /** The range as ±percent around a price: bounds at price × (1 − p/100) and price × (1 + p/100). */
+  percent?: number;
+}
+
+/** Value of the position over time, for profit and loss. */
+export interface Stats {
+  /** 'USD' or the symbol of token1 when there is no dollar price. */
+  unit: string;
+  since: number;
+  /** Gas paid so far (in unit), only while a price for ETH was known. */
+  gas: number;
+  gasEth: number;
+  /** Value paid out to the wallet and not reinvested (rewards without a swap route). */
+  payout: number;
+  /** v: value of position, open fees and rewards and leftovers; g, p: gas and payout up to then. */
+  samples: { t: number; v: number; g: number; p: number }[];
 }
 
 export interface BotState {
@@ -52,6 +84,11 @@ export interface BotState {
   /** Position currently managed (changes after every rebalance). */
   tokenId?: string;
   pool?: string;
+  start?: StartRange;
+  lastCompoundAt?: number;
+  /** Reward token of the gauge (AERO), known after the first payout. */
+  rewardToken?: string;
+  stats?: Stats;
   /** Leftovers of earlier rebalances that are still in the wallet and belong to the position. */
   leftover0: string;
   leftover1: string;
@@ -64,24 +101,29 @@ export function emptyState(): BotState {
   return { version: 1, leftover0: '0', leftover1: '0', history: [] };
 }
 
+/** Where a JSON document is kept: a file (command line) or the storage of the app. */
+export interface DocumentStore {
+  read(): string | undefined;
+  write(text: string): void;
+}
+
 export class StateStore {
   /** A read-only store never writes, so a status check cannot overwrite the file of a running bot. */
   constructor(
-    private readonly path: string,
+    private readonly doc: DocumentStore,
     private readonly readOnly = false,
   ) {}
 
   load(): BotState {
-    if (!existsSync(this.path)) return emptyState();
-    const parsed = JSON.parse(readFileSync(this.path, 'utf8')) as Partial<BotState>;
-    if (parsed.version !== 1) throw new Error(`Unbekanntes Format der Zustandsdatei ${this.path}`);
+    const text = this.doc.read();
+    if (text === undefined) return emptyState();
+    const parsed = JSON.parse(text) as Partial<BotState>;
+    if (parsed.version !== 1) throw new Error('Unbekanntes Format der Zustandsdaten.');
     return { ...emptyState(), ...parsed } as BotState;
   }
 
   save(state: BotState): void {
     if (this.readOnly) return;
-    const tmp = `${this.path}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`);
-    renameSync(tmp, this.path);
+    this.doc.write(`${JSON.stringify(state, null, 2)}\n`);
   }
 }

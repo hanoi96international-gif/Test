@@ -13,16 +13,19 @@ export const POSITION_MANAGER_ABI = [
   'function mint((address token0, address token1, int24 tickSpacing, int24 tickLower, int24 tickUpper, uint256 amount0Desired, uint256 amount1Desired, uint256 amount0Min, uint256 amount1Min, address recipient, uint256 deadline, uint160 sqrtPriceX96) params) payable returns (uint256 tokenId, uint128 liquidity, uint256 amount0, uint256 amount1)',
   'function decreaseLiquidity((uint256 tokenId, uint128 liquidity, uint256 amount0Min, uint256 amount1Min, uint256 deadline) params) payable returns (uint256 amount0, uint256 amount1)',
   'function collect((uint256 tokenId, address recipient, uint128 amount0Max, uint128 amount1Max) params) payable returns (uint256 amount0, uint256 amount1)',
+  'function increaseLiquidity((uint256 tokenId, uint256 amount0Desired, uint256 amount1Desired, uint256 amount0Min, uint256 amount1Min, uint256 deadline) params) payable returns (uint128 liquidity, uint256 amount0, uint256 amount1)',
   'function multicall(bytes[] data) payable returns (bytes[] results)',
 ] as const;
 
 export const FACTORY_ABI = [
   'function getPool(address tokenA, address tokenB, int24 tickSpacing) view returns (address)',
+  'function tickSpacings() view returns (int24[])',
 ] as const;
 
 export const POOL_ABI = [
   'function slot0() view returns (uint160 sqrtPriceX96, int24 tick, uint16 observationIndex, uint16 observationCardinality, uint16 observationCardinalityNext, bool unlocked)',
   'function fee() view returns (uint24)',
+  'function liquidity() view returns (uint128)',
   'function gauge() view returns (address)',
   'function token0() view returns (address)',
   'function token1() view returns (address)',
@@ -36,6 +39,7 @@ export const GAUGE_ABI = [
   'function stakedValues(address _depositor) view returns (uint256[])',
   'function depositBlock(uint256 _tokenId) view returns (uint256)',
   'function gaugeFactory() view returns (address)',
+  'function earned(address _account, uint256[] _tokenIds) view returns (uint256)',
 ] as const;
 
 export const GAUGE_FACTORY_ABI = [
