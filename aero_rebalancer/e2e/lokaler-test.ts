@@ -1,0 +1,468 @@
+// End-to-end test of the bot against the real Aero CL contracts on a local anvil chain (no real money).
+// Preparation: e2e/vorbereiten.sh, then: npm run e2e
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Contract, JsonRpcProvider, MaxUint256, Wallet, getAddress, parseUnits, type Signer } from 'ethers';
+import { Chain } from '../src/chain.ts';
+import { readConfig } from '../src/config.ts';
+import { widthTicksFromPercent } from '../src/math.ts';
+import type { Notifier } from '../src/notify.ts';
+import { Rebalancer } from '../src/rebalancer.ts';
+import { type BotState, StateStore } from '../src/state.ts';
+import { KEYS, TestWallet, createPool, deployAero } from './deploy.ts';
+
+const BOT = fileURLToPath(new URL('..', import.meta.url));
+const ANVIL = process.env.ANVIL ?? 'anvil';
+const PORT = Number(process.env.E2E_PORT ?? 8546);
+const RPC = `http://127.0.0.1:${PORT}`;
+const WORK = mkdtempSync(join(tmpdir(), 'aero-e2e-'));
+const TRANSFER = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+
+// ------------------------------------------------------------------ chain with the real contracts
+const anvil = spawn(ANVIL, ['--chain-id', '8453', '--disable-code-size-limit', '--port', String(PORT), '--silent'], {
+  stdio: 'ignore',
+});
+anvil.on('error', (error) => {
+  console.error(`anvil konnte nicht gestartet werden (${error.message}). Ist Foundry installiert?`);
+  process.exit(1);
+});
+process.on('exit', () => anvil.kill());
+for (let i = 0; ; i++) {
+  try {
+    await new JsonRpcProvider(RPC, 8453, { staticNetwork: true }).getBlockNumber();
+    break;
+  } catch {
+    if (i > 100) throw new Error('anvil startet nicht');
+    await sleep(100);
+  }
+}
+
+const d = await deployAero(RPC);
+const provider = d.provider;
+const { pool, gauge, token0, token1 } = await createPool(d, d.weth, d.usdc, 100, 3000);
+const npmAddress = await d.npm.getAddress();
+const routerAddress = await d.router.getAddress();
+const quoterAddress = await d.quoter.getAddress();
+const poolAddress = await pool.getAddress();
+const gaugeAddress = await gauge.getAddress();
+const isWethToken0 = (await token0.symbol()) === 'WETH';
+const dec1 = Number(await token1.decimals());
+// a longer minimum stake time than the default 5 blocks, to see the bot wait for it
+await (await d.gaugeFactory.setMinStakeBlocks(gaugeAddress, 30)).wait();
+
+// the bot under test signs with its own Wallet; these are for the test's own transactions
+const lp = new TestWallet(KEYS[1]!, provider);
+const botA = new TestWallet(KEYS[2]!, provider);
+const trader = new TestWallet(KEYS[3]!, provider);
+const botB = new TestWallet(KEYS[4]!, provider);
+const weth = (value: string) => parseUnits(value, 18);
+const usdc = (value: string) => parseUnits(value, 6);
+/** Token amounts in pool order (amount0, amount1). */
+const amounts = (wethAmount: string, usdcAmount: string): [bigint, bigint] =>
+  isWethToken0 ? [weth(wethAmount), usdc(usdcAmount)] : [usdc(usdcAmount), weth(wethAmount)];
+
+for (const wallet of [lp, botA, trader, botB]) {
+  const big = wallet === lp || wallet === trader;
+  await (await d.weth.mint(wallet.address, weth(big ? '100000' : '10'))).wait();
+  await (await d.usdc.mint(wallet.address, usdc(big ? '300000000' : '50000'))).wait();
+}
+
+// ------------------------------------------------------------------ helpers
+async function tick(): Promise<number> {
+  return Number((await pool.slot0()).tick);
+}
+
+async function approveMax(token: Contract, signer: Signer, spender: string): Promise<void> {
+  await (await (token.connect(signer) as Contract).approve(spender, MaxUint256)).wait();
+}
+
+async function mintPosition(signer: Wallet, tickLower: number, tickUpper: number, [amount0, amount1]: [bigint, bigint]) {
+  await approveMax(token0, signer, npmAddress);
+  await approveMax(token1, signer, npmAddress);
+  const receipt = await (
+    await (d.npm.connect(signer) as Contract).mint({
+      token0: await token0.getAddress(),
+      token1: await token1.getAddress(),
+      tickSpacing: 100,
+      tickLower,
+      tickUpper,
+      amount0Desired: amount0,
+      amount1Desired: amount1,
+      amount0Min: 0n,
+      amount1Min: 0n,
+      recipient: signer.address,
+      deadline: 2n ** 40n,
+      sqrtPriceX96: 0n,
+    })
+  ).wait();
+  for (const log of receipt.logs) {
+    if (log.address === npmAddress && log.topics[0] === TRANSFER && log.topics.length === 4 && BigInt(log.topics[1]) === 0n) {
+      return BigInt(log.topics[3]);
+    }
+  }
+  throw new Error('keine Positions-ID');
+}
+
+function sqrtAtTick(t: number): bigint {
+  return BigInt(Math.floor(Math.sqrt(1.0001 ** t) * 2 ** 48)) * 2n ** 48n;
+}
+
+/** Moves the pool price to `target` with one big trade (the price limit stops it there). */
+async function moveTo(target: number): Promise<void> {
+  const current = await tick();
+  const zeroForOne = target < current;
+  const [tokenIn, tokenOut] = zeroForOne ? [token0, token1] : [token1, token0];
+  await approveMax(tokenIn, trader, routerAddress);
+  const params = {
+    tokenIn: await tokenIn.getAddress(),
+    tokenOut: await tokenOut.getAddress(),
+    tickSpacing: 100,
+    recipient: trader.address,
+    deadline: 2n ** 40n,
+    amountIn: (await tokenIn.symbol()) === 'WETH' ? weth('50000') : usdc('150000000'),
+    amountOutMinimum: 0n,
+    sqrtPriceLimitX96: sqrtAtTick(target),
+  };
+  await (await (d.router.connect(trader) as Contract).exactInputSingle(params)).wait();
+  console.log(`Preis bewegt: Tick ${current} -> ${await tick()}`);
+}
+
+async function mine(blocks: number, seconds = 0): Promise<void> {
+  if (seconds) await provider.send('evm_increaseTime', [seconds]);
+  await provider.send('anvil_mine', [`0x${blocks.toString(16)}`]);
+}
+
+async function balances(address: string): Promise<[bigint, bigint]> {
+  return [await token0.balanceOf(address), await token1.balanceOf(address)];
+}
+
+async function positionOf(id: bigint) {
+  const p = await d.npm.positions(id);
+  return { tickLower: Number(p.tickLower), tickUpper: Number(p.tickUpper), liquidity: p.liquidity as bigint };
+}
+
+/** Value of a position plus extra tokens, in token1 units at the current price (floats). */
+async function value(id: bigint | undefined, extra0: bigint, extra1: bigint): Promise<number> {
+  const sp = Number((await pool.slot0()).sqrtPriceX96) / 2 ** 96;
+  let amount0 = Number(extra0);
+  let amount1 = Number(extra1);
+  if (id !== undefined) {
+    const p = await positionOf(id);
+    const sa = Math.sqrt(1.0001 ** p.tickLower);
+    const sb = Math.sqrt(1.0001 ** p.tickUpper);
+    const s = Math.min(Math.max(sp, sa), sb);
+    amount0 += (Number(p.liquidity) * (sb - s)) / (s * sb);
+    amount1 += Number(p.liquidity) * (s - sa);
+  }
+  return amount0 * sp * sp + amount1;
+}
+
+function readState(file: string): BotState {
+  return JSON.parse(readFileSync(file, 'utf8')) as BotState;
+}
+
+function env(extra: Record<string, string>): Record<string, string> {
+  return {
+    RPC_URL: RPC,
+    TESTMODUS: 'nein',
+    WARTEZEIT_MINUTEN: '0',
+    PRUEF_INTERVALL_SEKUNDEN: '5',
+    POSITION_MANAGER_ADRESSE: npmAddress,
+    ROUTER_ADRESSE: routerAddress,
+    QUOTER_ADRESSE: quoterAddress,
+    ENV_DATEI: join(WORK, 'keine.env'),
+    ...extra,
+  };
+}
+
+function notifier(prefix: string, lines: string[]): Notifier {
+  const push = (kind: string, message: string) => {
+    lines.push(message);
+    console.log(`  [${prefix}${kind}] ${message.replace(/\n/g, '\n    ')}`);
+  };
+  return { log: (m) => push('', m), warn: (m) => push(' WARNUNG', m), notify: async (m) => push(' MELDUNG', m) };
+}
+
+/** Provider that can refuse to broadcast: simulates a crash between signing and sending. */
+class CrashProvider extends JsonRpcProvider {
+  blockBroadcast = false;
+  override async broadcastTransaction(signedTx: string) {
+    if (this.blockBroadcast) throw new Error('simulierter Absturz vor dem Senden');
+    return super.broadcastTransaction(signedTx);
+  }
+}
+
+/** State file that stops being written once `freezeWhen` matched: simulates the process dying there. */
+class FreezingStore extends StateStore {
+  private frozen = false;
+  constructor(
+    path: string,
+    private readonly freezeWhen: (state: BotState) => boolean,
+  ) {
+    super(path);
+  }
+  override save(state: BotState): void {
+    if (this.frozen) throw new Error('simulierter Absturz (Prozess beendet)');
+    super.save(state);
+    if (this.freezeWhen(state)) this.frozen = true;
+  }
+}
+
+async function inProcessBot(
+  prefix: string,
+  key: string,
+  extraEnv: Record<string, string>,
+  lines: string[],
+  options: { store?: StateStore; blockBroadcast?: boolean } = {},
+): Promise<Rebalancer> {
+  const cfg = readConfig(env({ PRIVATE_KEY: key, ...extraEnv }));
+  const p = new CrashProvider(RPC, undefined, { staticNetwork: true, pollingInterval: 100, cacheTimeout: -1 });
+  p.blockBroadcast = options.blockBroadcast ?? false;
+  const wallet = new Wallet(key, p);
+  const out = notifier(prefix, lines);
+  const store = options.store ?? new StateStore(cfg.stateFile);
+  const bot = new Rebalancer(cfg, new Chain(p, wallet, 8453n, out.log), store, out, wallet.address);
+  await bot.init();
+  return bot;
+}
+
+/** Runs the real start command (npm start / npm run status) as a separate process. */
+async function runCli(prefix: string, args: string[], extraEnv: Record<string, string>, until?: () => boolean) {
+  const child = spawn(join(BOT, 'node_modules', '.bin', 'tsx'), ['src/index.ts', ...args], {
+    cwd: BOT,
+    env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '', ...env(extraEnv) },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  const onData = (chunk: Buffer) => {
+    output += chunk.toString();
+    for (const line of chunk.toString().split('\n')) if (line.trim()) console.log(`  [${prefix}] ${line}`);
+  };
+  child.stdout.on('data', onData);
+  child.stderr.on('data', onData);
+  const exited = new Promise<number | null>((resolve) => child.on('exit', (code) => resolve(code)));
+  if (until) {
+    const started = Date.now();
+    while (!until() && child.exitCode === null) {
+      if (Date.now() - started > 180_000) {
+        child.kill('SIGKILL');
+        throw new Error(`${prefix}: Zeitüberschreitung`);
+      }
+      await sleep(250);
+    }
+    child.kill('SIGINT');
+  }
+  return { code: await exited, output };
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+const results: string[] = [];
+function ok(message: string): void {
+  results.push(`✔ ${message}`);
+  console.log(`✔ ${message}`);
+}
+
+// ------------------------------------------------------------------ market liquidity
+{
+  const start = await tick();
+  const [lower, upper] = [Math.floor((start - 30_000) / 100) * 100, Math.floor((start + 30_000) / 100) * 100];
+  await mintPosition(lp, lower, upper, amounts('2000', '6000000'));
+}
+
+// ================================================================== A: staked position, price rises
+console.log('\n=== A: gestakte Position, Preis steigt über den Bereich (echtes Startkommando) ===');
+{
+  const base = Math.floor((await tick()) / 100) * 100;
+  const id = await mintPosition(botA, base - 500, base + 500, amounts('1', '3000'));
+  await (await (d.npm.connect(botA) as Contract).approve(gaugeAddress, id)).wait();
+  await (await (gauge.connect(botA) as Contract).deposit(id)).wait();
+  const foreign = await balances(botA.address);
+  await mine(1, 3600); // AERO emissions accrue while in range
+  await moveTo(base + 500 + 300);
+  await mine(14); // staked for about 18 of the 30 minimum blocks: waiting for the rest pays off
+
+  const stateFile = join(WORK, 'a.json');
+  const lines: string[] = [];
+  const extra = { ZUSTAND_DATEI: stateFile, POOL_ADRESSE: poolAddress };
+  const first = await inProcessBot('A', KEYS[2]!, extra, lines);
+  await first.tick();
+  assert.equal(readState(stateFile).rebalance, undefined, 'muss die Mindest-Stakezeit abwarten');
+  assert.ok(lines.some((line) => line.includes('Mindest-Stakezeit')));
+  ok('A: findet die gestakte Position über POOL_ADRESSE und wartet die Mindest-Stakezeit ab');
+  await mine(30);
+
+  const aeroBefore: bigint = await d.aero.balanceOf(botA.address);
+  const run = await runCli('A-start', [], { ...extra, PRIVATE_KEY: KEYS[2]! }, () => {
+    const state = existsSync(stateFile) ? readState(stateFile) : undefined;
+    return state?.history.length === 1 && !state.rebalance;
+  });
+  assert.equal(run.code, 0, 'Bot muss nach Strg+C sauber beenden');
+  assert.ok(!run.output.includes('Quoter nicht verfügbar'));
+  assert.ok(!existsSync(`${stateFile}.lock`), 'Lock-Datei muss weg sein');
+
+  const state = readState(stateFile);
+  const newId = BigInt(state.tokenId!);
+  assert.equal((await positionOf(id)).liquidity, 0n, 'alte Position muss leer sein');
+  assert.equal(getAddress(await d.npm.ownerOf(newId)), gaugeAddress, 'neue Position muss gestaked sein');
+  assert.ok(await gauge.stakedContains(botA.address, newId));
+  const p = await positionOf(newId);
+  const now = await tick();
+  assert.ok(p.tickLower <= now && now < p.tickUpper, 'neuer Bereich muss den Preis enthalten');
+  assert.equal(p.tickUpper - p.tickLower, 1000, 'Breite bleibt gleich');
+  assert.ok((await d.aero.balanceOf(botA.address)) > aeroBefore, 'AERO-Rewards beim Entstaken ausgezahlt');
+  const after = await balances(botA.address);
+  assert.equal(after[0] - foreign[0], BigInt(state.leftover0), 'Wallet-Änderung = Rest (token0)');
+  assert.equal(after[1] - foreign[1], BigInt(state.leftover1), 'Wallet-Änderung = Rest (token1)');
+  const rest = await value(undefined, BigInt(state.leftover0), BigInt(state.leftover1));
+  const total = await value(newId, BigInt(state.leftover0), BigInt(state.leftover1));
+  console.log(`  Positionswert ${(total / 10 ** dec1).toFixed(2)} USDC, davon Rest im Wallet ${(rest / 10 ** dec1).toFixed(4)} USDC`);
+  assert.ok(rest / total < 0.01, 'Rest unter 1 %');
+  ok(`A: entstaken, abziehen, tauschen, neu anlegen, staken: #${id} -> #${newId}, Rest unter 1 %`);
+  ok('A: fremdes Guthaben unangetastet, AERO ausgezahlt, Lock-Datei entfernt, sauberes Beenden');
+}
+
+// ================================================================== B: unstaked, price falls, crashes
+console.log('\n=== B: ungestakte Position, Preis fällt, zwei Abstürze mitten im Rebalance ===');
+const stateB = join(WORK, 'b.json');
+const base = Math.floor((await tick()) / 100) * 100;
+const firstB = await mintPosition(botB, base - 300, base + 300, amounts('2', '6000'));
+const foreignB = await balances(botB.address);
+{
+  // trading fees for the position: trades back and forth while it is in range
+  for (let i = 0; i < 3; i++) {
+    await moveTo(base + 250);
+    await moveTo(base - 250);
+  }
+  await moveTo(base - 300 - 400);
+  const extra = { ZUSTAND_DATEI: stateB, POSITION_ID: firstB.toString(), RANGE_BREITE_PROZENT: '10' };
+  const lines: string[] = [];
+
+  // 1) crash after signing the withdrawal, before it reached the node
+  const run1 = await inProcessBot('B1', KEYS[4]!, extra, lines, {
+    store: new FreezingStore(stateB, (s) => s.rebalance?.pendingTx?.kind === 'withdraw'),
+    blockBroadcast: true,
+  });
+  await run1.tick();
+  assert.equal(readState(stateB).rebalance?.pendingTx?.kind, 'withdraw');
+  assert.ok((await positionOf(firstB)).liquidity > 0n);
+  ok('B: Absturz zwischen Signieren und Senden: signierte Transaktion steht im Zustand');
+
+  // 2) restart, this time the process dies right after the swap was sent
+  const run2 = await inProcessBot('B2', KEYS[4]!, extra, lines, {
+    store: new FreezingStore(stateB, (s) => s.rebalance?.pendingTx?.kind === 'swap'),
+  });
+  await run2.tick();
+  let state = readState(stateB);
+  assert.equal((await positionOf(firstB)).liquidity, 0n, 'Abzug muss nach dem Neustart erfolgt sein');
+  assert.equal(state.rebalance?.pendingTx?.kind, 'swap');
+  assert.equal((await provider.getTransactionReceipt(state.rebalance!.pendingTx!.hash))?.status, 1);
+  ok('B: Neustart sendet die gespeicherte Transaktion; Absturz direkt nach dem Swap');
+
+  // 3) restart, must pick up the swap result and finish
+  const run3 = await inProcessBot('B3', KEYS[4]!, extra, lines);
+  await run3.tick();
+  state = readState(stateB);
+  assert.equal(state.rebalance, undefined);
+  assert.equal(state.history.length, 1);
+  const newId = BigInt(state.tokenId!);
+  assert.equal(getAddress(await d.npm.ownerOf(newId)), botB.address);
+  const p = await positionOf(newId);
+  const now = await tick();
+  assert.ok(p.tickLower <= now && now < p.tickUpper);
+  assert.equal(p.tickUpper - p.tickLower, widthTicksFromPercent(10, 100), 'Breite aus RANGE_BREITE_PROZENT');
+  const after = await balances(botB.address);
+  assert.equal(after[0] - foreignB[0], BigInt(state.leftover0));
+  assert.equal(after[1] - foreignB[1], BigInt(state.leftover1));
+  const rest = await value(undefined, BigInt(state.leftover0), BigInt(state.leftover1));
+  assert.ok(rest / (await value(newId, BigInt(state.leftover0), BigInt(state.leftover1))) < 0.01);
+  assert.ok(!lines.some((line) => line.includes('Quoter nicht verfügbar')));
+  ok(`B: nach zwei Abstürzen korrekt fertig: #${firstB} -> #${newId} (±10 %), Buchhaltung stimmt`);
+}
+
+// ================================================================== C: lost transaction
+console.log('\n=== C: signierte Transaktion geht verloren (Nonce anderweitig benutzt) ===');
+{
+  let state = readState(stateB);
+  const id = BigInt(state.tokenId!);
+  await moveTo((await positionOf(id)).tickUpper + 200);
+  const extra = { ZUSTAND_DATEI: stateB, RANGE_BREITE_PROZENT: '10' };
+  const lines: string[] = [];
+  const run1 = await inProcessBot('C1', KEYS[4]!, extra, lines, {
+    store: new FreezingStore(stateB, (s) => s.rebalance?.pendingTx?.kind === 'withdraw'),
+    blockBroadcast: true,
+  });
+  await run1.tick();
+  const lost = readState(stateB).rebalance!.pendingTx!;
+  // something else is sent from the wallet with the same nonce
+  await (await botB.sendTransaction({ to: botB.address, value: 0n, nonce: lost.nonce })).wait();
+  const run2 = await inProcessBot('C2', KEYS[4]!, extra, lines);
+  await run2.tick();
+  state = readState(stateB);
+  assert.equal(state.rebalance, undefined);
+  assert.equal(state.history.length, 2);
+  assert.ok(lines.some((line) => line.includes('nicht ausgeführt')));
+  const p = await positionOf(BigInt(state.tokenId!));
+  const now = await tick();
+  assert.ok(p.tickLower <= now && now < p.tickUpper);
+  const after = await balances(botB.address);
+  assert.equal(after[0] - foreignB[0], BigInt(state.leftover0), 'Reste korrekt übernommen (token0)');
+  assert.equal(after[1] - foreignB[1], BigInt(state.leftover1), 'Reste korrekt übernommen (token1)');
+  ok(`C: verlorene Transaktion erkannt, Schritt neu gesendet: #${id} -> #${state.tokenId}, Reste mitverwendet`);
+}
+
+// ================================================================== D: status check
+console.log('\n=== D: Statusabfrage (npm run status) ===');
+{
+  await moveTo((await positionOf(BigInt(readState(stateB).tokenId!))).tickLower - 200);
+  const before = statSync(stateB).mtimeMs;
+  const run = await runCli('D-status', ['--einmal'], { ZUSTAND_DATEI: stateB, PRIVATE_KEY: KEYS[4]! });
+  assert.equal(run.code, 0);
+  assert.ok(run.output.includes('TESTMODUS') && run.output.includes('Liquidität abziehen'));
+  assert.equal(statSync(stateB).mtimeMs, before, 'Statusabfrage darf die Zustandsdatei nicht schreiben');
+  ok('D: Statusabfrage zeigt den Plan, sendet nichts, Zustandsdatei unverändert');
+}
+
+// ================================================================== E: position emptied by hand
+console.log('\n=== E: Position wird während des Rebalance von Hand aufgelöst ===');
+{
+  const id = BigInt(readState(stateB).tokenId!);
+  const extra = { ZUSTAND_DATEI: stateB, RANGE_BREITE_PROZENT: '10' };
+  const lines: string[] = [];
+  const run1 = await inProcessBot('E1', KEYS[4]!, extra, lines, {
+    store: new FreezingStore(stateB, (s) => s.rebalance?.pendingTx?.kind === 'withdraw'),
+    blockBroadcast: true,
+  });
+  await run1.tick();
+  const nonce = readState(stateB).rebalance!.pendingTx!.nonce;
+  // the user empties the position on the website (same wallet, so the nonce of the stored transaction)
+  const npm = d.npm.connect(botB) as Contract;
+  const calls = [
+    npm.interface.encodeFunctionData('decreaseLiquidity', [
+      { tokenId: id, liquidity: (await positionOf(id)).liquidity, amount0Min: 0n, amount1Min: 0n, deadline: 2n ** 40n },
+    ]),
+    npm.interface.encodeFunctionData('collect', [
+      { tokenId: id, recipient: botB.address, amount0Max: 2n ** 128n - 1n, amount1Max: 2n ** 128n - 1n },
+    ]),
+  ];
+  await (await npm.multicall(calls, { nonce })).wait();
+  const wallet = await balances(botB.address);
+  const run2 = await inProcessBot('E2', KEYS[4]!, extra, lines);
+  await run2.tick();
+  await run2.tick();
+  const state = readState(stateB);
+  assert.equal(state.rebalance, undefined, 'Rebalance muss abgebrochen sein');
+  assert.equal(state.tokenId, id.toString());
+  assert.deepEqual(await balances(botB.address), wallet, 'Bot darf die Tokens nicht anfassen');
+  assert.ok(lines.some((line) => line.includes('von Hand aufgelöst')));
+  ok('E: von Hand geleerte Position erkannt, Rebalance abgebrochen, Wallet nicht angefasst');
+}
+
+console.log(`\nAlle Szenarien bestanden:\n${results.join('\n')}`);
+process.exit(0);

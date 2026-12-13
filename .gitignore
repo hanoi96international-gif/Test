@@ -1,3 +1,8 @@
 dist/
 __pycache__/
 *.pyc
+node_modules/
+.env
+aero_rebalancer/zustand*.json*
+aero_rebalancer/e2e/metadex-slipstream-public/
+aero_rebalancer/e2e/.soldeps/

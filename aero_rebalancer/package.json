@@ -1,0 +1,25 @@
+{
+  "name": "aero-rebalancer",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Rebalanciert eine Concentrated-Liquidity-Position auf Aero (aero.xyz), sobald sie aus dem Bereich läuft.",
+  "type": "module",
+  "engines": {
+    "node": ">=20.12"
+  },
+  "scripts": {
+    "start": "tsx src/index.ts",
+    "status": "tsx src/index.ts --einmal",
+    "check": "tsc --noEmit",
+    "test": "tsx --test test/*.test.ts",
+    "e2e": "tsx e2e/lokaler-test.ts"
+  },
+  "dependencies": {
+    "ethers": "6.17.0",
+    "tsx": "4.23.16"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "typescript": "5.9.3"
+  }
+}

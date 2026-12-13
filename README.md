@@ -67,3 +67,19 @@ Lokal: `python -m bounty_radar --sprachen python --min-betrag 100` (ohne Token l
 
 **Ehrlich:** Beliebte Bounties sind schnell vergeben, und manche Projekte nehmen nur Fixes von
 Leuten an, die ihren Code gut kennen. Der Radar spart dir die Suche, die eigentliche Arbeit ist der Fix.
+
+---
+
+# 🔄 Aero-Rebalancer
+
+Ein Bot für Liquiditätspositionen auf **aero.xyz**. Läuft der Preis aus deinem Bereich, holt er die
+Position aus dem Gauge, zieht die Liquidität ab, tauscht auf das passende Verhältnis, legt sie mittig
+um den aktuellen Preis neu an und staked sie wieder. Er läuft rund um die Uhr auf deinem Rechner oder
+einem kleinen Server und unterschreibt mit einem eigenen MetaMask-Konto nur für den Bot.
+
+**Einrichten:** Anleitung in [aero_rebalancer/README.md](aero_rebalancer/README.md), etwa 20 Minuten.
+Zuerst im Testmodus laufen lassen, dann zeigt er nur, was er tun würde.
+
+**Ehrlich:** Rebalancen schützt nicht vor Verlusten. Jede Umschichtung kostet Gebühren und macht
+Kursverluste („impermanent loss“) endgültig. Der Bot sorgt dafür, dass deine Position nicht tagelang
+außerhalb des Bereichs liegt und nichts verdient.
