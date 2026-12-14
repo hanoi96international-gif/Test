@@ -60,27 +60,50 @@ final class KeyVault {
     }
 
     synchronized boolean save(String secret) {
+        byte[] data;
+        try {
+            data = seal(secret);
+        } catch (GeneralSecurityException | IOException | RuntimeException first) {
+            // the Keystore key can become unusable (system update, broken Keystore entry); the file is replaced
+            // anyway, so a new key may take its place
+            Log.w(EngineHost.TAG, "Tresor: Schlüssel unbrauchbar, erzeuge einen neuen", first);
+            deleteKey();
+            try {
+                data = seal(secret);
+            } catch (GeneralSecurityException | IOException | RuntimeException e) {
+                Log.e(EngineHost.TAG, "Tresor: verschlüsseln fehlgeschlagen", e);
+                return false;
+            }
+        }
         FileOutputStream out = null;
         try {
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.ENCRYPT_MODE, key(true));
-            byte[] iv = cipher.getIV();
-            byte[] sealed = cipher.doFinal(secret.getBytes(StandardCharsets.UTF_8));
-            ByteBuffer buffer = ByteBuffer.allocate(2 + iv.length + sealed.length);
-            buffer.put(VERSION).put((byte) iv.length).put(iv).put(sealed);
             out = file.startWrite();
-            out.write(buffer.array());
+            out.write(data);
             file.finishWrite(out);
             return true;
-        } catch (GeneralSecurityException | IOException | RuntimeException e) {
+        } catch (IOException | RuntimeException e) {
             Log.e(EngineHost.TAG, "Tresor: speichern fehlgeschlagen", e);
             if (out != null) file.failWrite(out);
             return false;
         }
     }
 
+    private static byte[] seal(String secret) throws GeneralSecurityException, IOException {
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, key(true));
+        byte[] iv = cipher.getIV();
+        byte[] sealed = cipher.doFinal(secret.getBytes(StandardCharsets.UTF_8));
+        ByteBuffer buffer = ByteBuffer.allocate(2 + iv.length + sealed.length);
+        buffer.put(VERSION).put((byte) iv.length).put(iv).put(sealed);
+        return buffer.array();
+    }
+
     synchronized void clear() {
         file.delete();
+        deleteKey();
+    }
+
+    private static void deleteKey() {
         try {
             KeyStore store = KeyStore.getInstance("AndroidKeyStore");
             store.load(null);

@@ -18,20 +18,27 @@ import android.util.Log;
 public final class BotService extends Service {
     static final String ACTION_ALARM = "de.aerobot.rebalancer.ALARM";
     private static final int NOTIFICATION_ID = 1;
-    private static BotService running;
-    private static String text = "Wird gestartet …";
+    /** Guards the notification against an update while the service ends (it would stay behind). */
+    private static final Object LOCK = new Object();
+    private static volatile BotService running;
+    private static volatile String text = "Wird gestartet …";
     private PowerManager.WakeLock awake;
+    private volatile boolean foreground;
 
-    static boolean isRunning() {
-        return running != null;
+    /** Running with its notification: only then Android lets it run in the background for long. */
+    static boolean isForeground() {
+        BotService service = running;
+        return service != null && service.foreground;
     }
 
     /** From the visible app (main thread). */
     static void start(Context context) {
-        if (running != null) {
-            running.applySettings();
+        BotService service = running;
+        if (service != null && service.foreground) {
+            service.applySettings();
             return;
         }
+        // not running, or restarted by Android without its notification: from the visible app this is allowed
         startFromBackground(context, false);
     }
 
@@ -54,11 +61,13 @@ public final class BotService extends Service {
 
     /** Text of the notification after each check (any thread). */
     static void updateText(String summary) {
-        text = summary == null || summary.isEmpty() ? "Läuft" : summary;
-        BotService service = running;
-        if (service != null) {
-            service.getSystemService(NotificationManager.class)
-                    .notify(NOTIFICATION_ID, Notifications.service(service, text));
+        synchronized (LOCK) {
+            text = summary == null || summary.isEmpty() ? "Läuft" : summary;
+            BotService service = running;
+            if (service != null && service.foreground) {
+                service.getSystemService(NotificationManager.class)
+                        .notify(NOTIFICATION_ID, Notifications.service(service, text));
+            }
         }
     }
 
@@ -100,16 +109,26 @@ public final class BotService extends Service {
 
     private void goForeground() {
         Notification notification = Notifications.service(this, text);
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-        } else {
-            startForeground(NOTIFICATION_ID, notification);
+        try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            } else {
+                startForeground(NOTIFICATION_ID, notification);
+            }
+            foreground = true;
+        } catch (RuntimeException e) {
+            // Android 12+ refuses it when the system restarts the service from the background: no crash, the next
+            // alarm starts the service properly again
+            Log.w(EngineHost.TAG, "Vordergrund-Dienst nicht erlaubt: " + e);
         }
     }
 
     @Override
     public void onDestroy() {
-        running = null;
+        synchronized (LOCK) {
+            running = null;
+        }
+        getSystemService(NotificationManager.class).cancel(NOTIFICATION_ID);
         if (awake != null) {
             awake.release();
             awake = null;

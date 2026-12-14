@@ -13,7 +13,8 @@ public final class AlarmReceiver extends BroadcastReceiver {
         WakeLocks.acquireCycle(context, 60_000L);
         // if nothing answers, try again in a while; each check sets the real next time
         Alarms.schedule(context, 5 * 60);
-        if (BotService.isRunning()) EngineHost.get(context).onAlarm();
+        // a service that Android restarted without its notification is brought to the foreground again
+        if (BotService.isForeground()) EngineHost.get(context).onAlarm();
         else BotService.startFromBackground(context, true);
     }
 }

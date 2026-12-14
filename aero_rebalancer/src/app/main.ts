@@ -1,6 +1,6 @@
 // Start of the app page: loads settings and key, shows the setup or the overview and runs the bot.
 // On Android the page lives in a background service, so the bot keeps running when the app is closed.
-import { type AppPlatform, nativePlatform } from './device.ts';
+import { type AppPlatform, StorageError, nativePlatform } from './device.ts';
 import { type CycleHost, CycleDriver, Engine, LogBuffer } from './engine.ts';
 import { type AppSettings, defaultSettings, loadContracts, loadSettings, saveSettings, stateKey } from './settings.ts';
 import { AppUi, errorText } from './ui.ts';
@@ -32,7 +32,14 @@ function start(): void {
     root.textContent = 'Diese Seite ist Teil der Android-App „Aero-Bot“ und läuft nur dort.';
     return;
   }
-  run(root, platform);
+  try {
+    run(root, platform);
+  } catch (error) {
+    // e.g. the app data cannot be read right now: never go on with empty settings (they would overwrite the saved
+    // ones); the next alarm or visit of the app starts the page again
+    root.textContent = `Die App konnte nicht starten: ${errorText(error)} Sie versucht es beim nächsten Weckruf erneut.`;
+    window.aeroApp = { onAlarm: () => location.reload(), onResume: () => location.reload(), onBack: () => false };
+  }
 }
 
 function run(root: HTMLElement, platform: AppPlatform): void {
@@ -42,6 +49,7 @@ function run(root: HTMLElement, platform: AppPlatform): void {
   try {
     settings = loadSettings(platform.storage);
   } catch (error) {
+    if (error instanceof StorageError) throw error;
     // keep the unreadable text for a look later, then start with defaults
     const text = platform.storage.get('einstellungen');
     if (text) platform.storage.set('einstellungen-defekt', text);
@@ -113,8 +121,35 @@ function run(root: HTMLElement, platform: AppPlatform): void {
     },
   });
 
+  /** The key from the vault; `vaultFailed` if it exists but cannot be read now (Keystore not ready, broken). */
+  let vaultFailed = false;
+  const loadKey = (): string | undefined => {
+    try {
+      const key = platform.vault.load();
+      vaultFailed = false;
+      return key;
+    } catch (error) {
+      vaultFailed = true;
+      log.push('warnung', undefined, `Der gespeicherte Schlüssel ist gerade nicht lesbar (${errorText(error)}).`);
+      return undefined;
+    }
+  };
+  const KEY_RETRY_SECONDS = 300;
+
   window.aeroApp = {
     onAlarm: () => {
+      if (!engine && vaultFailed && settings.running) {
+        // the bot was on: keep trying instead of giving up (a Keystore that is not ready yet recovers)
+        const key = loadKey();
+        if (key) {
+          log.push('info', undefined, 'Der Schlüssel ist wieder lesbar, der Bot läuft weiter.');
+          ui.showDashboard(startEngine(key));
+        } else {
+          platform.cycleEnd(KEY_RETRY_SECONDS, 'Schlüssel nicht lesbar – bitte die App öffnen');
+        }
+        log.flush();
+        return;
+      }
       if (settings.running) driver?.trigger();
       else syncBackground(); // the service should not run: tell it again
     },
@@ -128,14 +163,19 @@ function run(root: HTMLElement, platform: AppPlatform): void {
     log.push('warnung', undefined, `Fehler in der App: ${errorText(event.reason)}`);
   });
 
-  let privateKey: string | undefined;
-  try {
-    privateKey = platform.vault.load();
-  } catch (error) {
-    startProblem = `Der gespeicherte Schlüssel ist nicht lesbar (${errorText(error)}). Bitte die Wallet neu eintragen.`;
-  }
+  const privateKey = loadKey();
+  log.flush();
   if (privateKey) {
     ui.showDashboard(startEngine(privateKey));
+  } else if (vaultFailed) {
+    // the key exists but cannot be read now: the bot stays on and tries again with each alarm
+    syncBackground();
+    if (settings.running) platform.cycleEnd(KEY_RETRY_SECONDS, 'Schlüssel nicht lesbar – bitte die App öffnen');
+    ui.showSetup();
+    startProblem =
+      'Der gespeicherte Schlüssel ist gerade nicht lesbar. ' +
+      (settings.running ? 'Ich versuche es alle 5 Minuten erneut. ' : '') +
+      'Klappt es nicht, trage die Wallet hier neu ein.';
   } else {
     // without a key nothing can run in the background
     if (settings.running) {

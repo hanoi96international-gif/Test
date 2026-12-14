@@ -164,7 +164,24 @@ export function parseRpcUrl(value: unknown): string {
   if (url.protocol !== 'https:' && url.protocol !== 'http:') {
     throw new ValidationError('Die RPC-URL muss mit https:// beginnen.');
   }
+  // unencrypted, anyone in the same WLAN could feed the bot false prices (and the swap limits made from them)
+  if (url.protocol === 'http:' && !isLocalHost(url.hostname)) {
+    throw new ValidationError(
+      'Ohne Verschlüsselung (http://) nur für eine eigene Node im Heimnetz: sonst könnte jemand im WLAN dem Bot ' +
+        'falsche Preise unterschieben. Nimm eine https://-Adresse.',
+    );
+  }
   return text;
+}
+
+/** This device or a private network (own node at home). */
+function isLocalHost(hostname: string): boolean {
+  const name = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (name === 'localhost' || name.endsWith('.local') || name === '::1') return true;
+  const parts = name.split('.');
+  if (parts.length !== 4 || !parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255)) return false;
+  const [a, b] = parts.map(Number) as [number, number];
+  return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
 }
 
 /** Applies the changes the app sent for one position. Unknown or broken values are refused. */

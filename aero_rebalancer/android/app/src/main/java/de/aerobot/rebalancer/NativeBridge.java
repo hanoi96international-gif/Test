@@ -94,7 +94,7 @@ final class NativeBridge {
             json.put("notifications", app.getSystemService(NotificationManager.class).areNotificationsEnabled());
             json.put("batteryOptimizationOff", power.isIgnoringBatteryOptimizations(app.getPackageName()));
             json.put("exactAlarms", Alarms.exactAllowed(app));
-            json.put("serviceRunning", BotService.isRunning());
+            json.put("serviceRunning", BotService.isForeground());
             json.put("sdk", Build.VERSION.SDK_INT);
         } catch (JSONException e) {
             return "{}";

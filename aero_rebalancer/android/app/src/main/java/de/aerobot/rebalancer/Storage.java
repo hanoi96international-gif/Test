@@ -30,8 +30,9 @@ final class Storage {
         } catch (FileNotFoundException e) {
             return null;
         } catch (IOException e) {
+            // not "nothing saved": the page must not go on as if there were no state (it gets an exception)
             Log.e(EngineHost.TAG, "Lesen fehlgeschlagen: " + key, e);
-            return null;
+            throw new IllegalStateException("Lesen fehlgeschlagen: " + key);
         }
     }
 

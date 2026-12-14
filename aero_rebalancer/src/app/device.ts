@@ -78,7 +78,16 @@ export function nativePlatform(bridge: AeroNativeBridge | undefined = window.Aer
   if (!bridge) return undefined;
 
   const storage: KeyValueStorage = {
-    get: (key) => bridge.storageGet(key) ?? undefined,
+    get: (key) => {
+      let text: string | null;
+      try {
+        text = bridge.storageGet(key);
+      } catch {
+        // a read error is not "nothing saved": the caller must not go on with an empty state
+        throw new StorageError(`Gespeicherte Daten nicht lesbar (${key}).`);
+      }
+      return text ?? undefined;
+    },
     set: (key, value) => {
       // the bot keeps signed transactions here before it sends them: a failed write must stop it
       if (!bridge.storageSet(key, value)) throw new StorageError(`Speichern fehlgeschlagen (${key}). Ist der Speicher voll?`);

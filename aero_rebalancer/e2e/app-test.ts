@@ -229,7 +229,11 @@ function fakeNative(contractsJson: string): void {
       delete store[key];
       save();
     },
-    vaultLoad: () => store.__tresor ?? null,
+    vaultLoad: () => {
+      // like the Keystore right after a restart of the phone or after a broken update
+      if (localStorage.getItem('__tresorKaputt')) throw new Error('Java exception was raised during method invocation');
+      return store.__tresor ?? null;
+    },
     vaultSave: (secret: string) => {
       store.__tresor = secret;
       save();
@@ -373,6 +377,13 @@ assert.ok(!(await card.innerText()).includes('liefert'), 'keine Hinweise auf feh
 await shot('2-position');
 ok(`Position #${firstId} hinzugefügt: im Bereich, Modus „Nur beobachten“, APR live (${cells.join(' / ')}), Range wie beim Start`);
 
+await page.getByPlaceholder('Nummer, z. B. 12345').fill('999999');
+await page.getByRole('button', { name: 'Hinzufügen' }).click();
+await page.getByText(/Position #999999 gibt es im Aero-Position-Manager auf Base nicht/).waitFor({ timeout: 60_000 });
+assert.equal(await page.locator('section.position').count(), 1, 'keine Karte für eine falsche Nummer');
+assert.equal(JSON.parse((await storage()).einstellungen!).slots.length, 1, 'nichts gespeichert');
+ok('Falsche Positionsnummer: klare Meldung, nichts hinzugefügt');
+
 await card.getByRole('button', { name: 'Range & APR' }).click();
 const dialog = page.locator('.dialog');
 await dialog.getByText('Gebühren-APR').waitFor({ timeout: 60_000 });
@@ -466,6 +477,22 @@ await until('Position nach Neustart', async () => /APR live/i.test(await page.lo
 assert.equal(await page.locator('label.switch input').first().isChecked(), true, 'Bot läuft nach dem Neustart weiter');
 await shot('5-nach-neustart');
 ok('Nach dem Neustart: Schlüssel aus dem Tresor, Position und Einstellungen da, Bot läuft weiter');
+
+// ================================================================== key vault not readable at the start
+console.log('\n=== Tresor beim Start nicht lesbar (Keystore noch nicht bereit) ===');
+await page.evaluate(() => localStorage.setItem('__tresorKaputt', '1'));
+await page.reload();
+await page.getByText(/Schlüssel ist gerade nicht lesbar/).waitFor();
+saved = await storage();
+assert.equal(JSON.parse(saved.einstellungen!).running, true, 'der Bot bleibt eingeschaltet');
+assert.ok(saved.__tresor, 'der Schlüssel bleibt im Tresor');
+assert.ok(saved[stateKey], 'die Positionsdaten bleiben');
+assert.equal(await page.evaluate(() => (window as any).__bot.enabled), true, 'der Hintergrunddienst bleibt an');
+await page.evaluate(() => localStorage.removeItem('__tresorKaputt'));
+await page.evaluate(() => (window as any).aeroApp.onAlarm());
+await page.getByText('Bot im Hintergrund').waitFor();
+await until('Position nach Erholung', async () => /APR live/i.test(await page.locator('section.position').first().innerText()), 60);
+ok('Tresor beim Start nicht lesbar: Bot bleibt an, der nächste Weckruf lädt den Schlüssel und macht weiter');
 
 // ================================================================== remove the wallet
 console.log('\n=== Wallet entfernen ===');

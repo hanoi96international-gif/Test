@@ -43,12 +43,12 @@ final class Http {
             }
             int status = connection.getResponseCode();
             InputStream in = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
+            // read to the end and closed: the connection goes back to the pool (no new TLS handshake each time)
             String text = in == null ? "" : read(in);
             host.httpAnswer(id, status, text, null);
         } catch (Exception e) {
-            host.httpAnswer(id, 0, null, describe(e));
-        } finally {
             if (connection != null) connection.disconnect();
+            host.httpAnswer(id, 0, null, describe(e));
         }
     }
 

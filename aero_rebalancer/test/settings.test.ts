@@ -60,6 +60,13 @@ test('global settings: RPC URL, Telegram and limits are validated', () => {
   assert.equal(settings.intervalSeconds, 90);
   assert.equal(settings.running, true);
   assert.throws(() => applyGlobalPatch(settings, { rpcUrl: 'javascript:alert(1)' }), ValidationError);
+  // unencrypted only to an own node at home
+  assert.throws(() => applyGlobalPatch(settings, { rpcUrl: 'http://mainnet.base.org' }), /Heimnetz/);
+  assert.throws(() => applyGlobalPatch(settings, { rpcUrl: 'http://8.8.8.8:8545' }), /Heimnetz/);
+  for (const local of ['http://127.0.0.1:8545', 'http://192.168.1.20:8545', 'http://node.local:8545', 'http://[::1]:8545']) {
+    applyGlobalPatch(settings, { rpcUrl: local });
+    assert.equal(settings.rpcUrl, local);
+  }
   assert.throws(() => applyGlobalPatch(settings, { intervalSeconds: 5 }), ValidationError);
   assert.throws(() => applyGlobalPatch(settings, { telegramToken: 'abc' }), ValidationError);
   applyGlobalPatch(settings, { telegramToken: '123456:AAHabcdefghijklmnopqrstuv', telegramChatId: '-1001' });

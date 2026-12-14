@@ -49,7 +49,12 @@ export class LogBuffer {
     private readonly storage?: KeyValueStorage,
     private readonly max = 400,
   ) {
-    const text = storage?.get(LOG_KEY);
+    let text: string | undefined;
+    try {
+      text = storage?.get(LOG_KEY);
+    } catch {
+      // the log is not important enough to stop the app
+    }
     if (text) {
       try {
         this.entries = (JSON.parse(text) as LogEntry[]).slice(-max);

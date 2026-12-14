@@ -91,6 +91,9 @@ klappt nur, wenn die neue APK mit demselben Schlüssel signiert ist wie die alte
 
 1. **Netzwerk** wählen, auf dem deine Position liegt (Base, OP Mainnet, Arbitrum, Ethereum, Ink oder eine
    eigene RPC-URL). Ein eigener Zugang von Alchemy, QuickNode o. ä. ist zuverlässiger als die öffentlichen.
+   Eigene Adressen müssen mit `https://` beginnen. `http://` nimmt die App nur für eine eigene Node im
+   Heimnetz an (z. B. `http://192.168.1.20:8545`), weil sonst jemand im selben WLAN dem Bot falsche Preise
+   unterschieben könnte.
 2. **Privaten Schlüssel** des Bot-Kontos einfügen. Oder unter „Seed-Phrase“ die Wörter eingeben,
    „Konten anzeigen“ tippen und das Konto wählen. Die Adressen stehen dabei, vergleiche sie mit MetaMask.
 3. „Speichern und weiter“.
@@ -107,6 +110,10 @@ beliebig viele Positionen hinzufügen. Jede hat einen eigenen **Modus**:
 - **Automatisch:** Der Bot rebalanced und compoundet selbst. Lass ihn vorher eine Weile beobachten.
 
 „Jetzt neu aufstellen“ rebalanced sofort, auch wenn die Position gerade im Bereich ist.
+
+„Position entfernen“ nimmt sie nur aus der App, auf der Chain bleibt sie, wie sie ist. Ist bei ihr gerade
+ein Rebalance oder Compound nicht fertig, warnt die App: Wer dann „Trotzdem entfernen“ wählt, findet die schon
+abgezogenen Tokens im Wallet, der Bot kümmert sich nicht mehr darum. Besser erst fertig laufen lassen.
 
 ### Im Hintergrund laufen lassen
 
@@ -153,7 +160,10 @@ Range, desto höher die APR, aber desto öfter wird rebalanced, und jeder Rebala
 ### Auto-Compound
 
 In den „Einstellungen“ der Position: **spätestens alle 24 h** (oder alle 1 bis 12 h, oder aus). Von selbst
-compoundet der Bot nur, wenn es sich lohnt. „Jetzt compounden“ macht es sofort, auch bei kleinen Beträgen.
+compoundet der Bot nur, wenn es sich lohnt (Erträge mindestens doppelt so viel wert wie das Gas). Gibt es für
+die Tokens keinen Dollarkurs, compoundet er nach Plan. „Jetzt compounden“ macht es sofort, auch bei kleinen
+Beträgen. Verlässt der Preis während des Compounds die Range, zahlt der Bot ohne Tausch ein, was passt; der
+Rest bleibt im Wallet und fließt in den nächsten Rebalance.
 Bei gestakten Positionen wartet er das Ende der Mindest-Stakezeit ab, sonst würden die Rewards verfallen.
 In den Einstellungen der Position stehen auch die Wartezeit vor dem Rebalance und die Slippage.
 
@@ -174,6 +184,12 @@ Ein Sternchen heißt: Die Position ist jünger als der Zeitraum, gezählt wird s
   Die Oberfläche selbst hat keinen Internetzugang.
 - **Einstellungen → „Wallet entfernen“** löscht Schlüssel, Positionsdaten und Protokoll vom Handy. Die
   Positionen auf der Chain bleiben, wie sie sind.
+- Ist der Schlüssel beim Start einmal nicht lesbar (das Android-Keystore ist z. B. direkt nach einem Update
+  noch nicht bereit), bleibt der Bot eingeschaltet und versucht es alle 5 Minuten erneut. Klappt es dauerhaft
+  nicht, die Wallet neu eintragen. Ein angefangener Rebalance geht danach weiter.
+- Ein offener Rebalance gehört zu genau einer Wallet und einem Netzwerk. Trägst du mittendrin eine andere
+  Wallet oder ein anderes Netzwerk ein, hält der Bot die Position mit einem Hinweis an, statt fremde Schritte
+  weiterzuführen.
 - Wer dein entsperrtes Handy hat, kann den Bot bedienen, aber weder den Schlüssel auslesen noch Geld an
   andere Adressen schicken. Nimm trotzdem ein eigenes Konto nur für den Bot.
 
@@ -344,6 +360,7 @@ startet und fertig ist, und wenn etwas schiefgeht.
 | „Der Bot läuft schon“ | Es läuft bereits ein Bot mit derselben Zustandsdatei. |
 | App prüft im Standby nicht | Berechtigungen oben in der App prüfen; bei Xiaomi, Samsung & Co. den Hersteller-Hinweis befolgen. |
 | Update lässt sich nicht installieren | Die neue APK ist mit einem anderen Schlüssel signiert. Alte App deinstallieren (löscht Schlüssel und Einstellungen) und neu einrichten. |
+| „Rebalance offen, der zu Wallet … gehört“ | Ein angefangener Rebalance stammt von einer anderen Wallet oder einem anderen Netzwerk. Zurückwechseln und fertig laufen lassen, oder die Position entfernen und neu hinzufügen. |
 
 Am Rechner eine andere Position übernehmen: `POSITION_ID` ändern und neu starten. Das geht nur, wenn
 gerade kein Rebalance offen ist.
