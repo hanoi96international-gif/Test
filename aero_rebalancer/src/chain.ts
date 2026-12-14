@@ -11,24 +11,9 @@ import {
   parseUnits,
 } from 'ethers';
 import { isDefinite } from './apr.ts';
+import { chainName, txLink } from './chains.ts';
 
 export const TRANSFER_TOPIC = id('Transfer(address,address,uint256)');
-
-const EXPLORERS: Record<string, string> = {
-  '1': 'https://etherscan.io/tx/',
-  '10': 'https://optimistic.etherscan.io/tx/',
-  '8453': 'https://basescan.org/tx/',
-  '42161': 'https://arbiscan.io/tx/',
-  '57073': 'https://explorer.inkonchain.com/tx/',
-};
-
-export const CHAIN_NAMES: Record<string, string> = {
-  '1': 'Ethereum',
-  '10': 'OP Mainnet',
-  '8453': 'Base',
-  '42161': 'Arbitrum',
-  '57073': 'Ink',
-};
 
 export interface SignedTx {
   hash: string;
@@ -85,12 +70,11 @@ export class Chain {
   ) {}
 
   get chainName(): string {
-    return CHAIN_NAMES[this.chainId.toString()] ?? `Chain ${this.chainId}`;
+    return chainName(this.chainId);
   }
 
   txLink(hash: string): string {
-    const explorer = EXPLORERS[this.chainId.toString()];
-    return explorer ? `${explorer}${hash}` : hash;
+    return txLink(this.chainId, hash);
   }
 
   async baseFee(): Promise<bigint> {
