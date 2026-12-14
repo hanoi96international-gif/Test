@@ -1,0 +1,17 @@
+node_modules/
+dist/
+.env
+zustand*.json*
+e2e/metadex-slipstream-public/
+e2e/.soldeps/
+# Android: build output, generated web assets, signing data (never commit the keystore)
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/keystore.properties
+android/app/src/main/assets/web/
+*.jks
+*.keystore
+*.apk
+*.aab

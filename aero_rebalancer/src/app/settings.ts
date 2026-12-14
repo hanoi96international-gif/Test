@@ -1,8 +1,10 @@
 // Settings of the app: network, notifications, limits and one entry per managed position.
-import { type Config, type StakeMode } from '../config.ts';
+import { AERO_METAQUOTER, AERO_POSITION_MANAGER, AERO_SWAP_ROUTER, type Config, type StakeMode } from '../config.ts';
 import type { KeyValueStorage } from './platform.ts';
 
 const SETTINGS_KEY = 'einstellungen';
+/** Contract addresses for tests against a local chain (never set in the normal app). */
+const CONTRACTS_KEY = 'vertraege';
 
 export type SlotMode = 'aus' | 'beobachten' | 'automatisch';
 
@@ -33,6 +35,8 @@ export interface AppSettings {
   intervalSeconds: number;
   maxGasGwei: number;
   maxRebalancesPerDay: number;
+  /** Android: keep the processor awake while the bot runs (reacts at once even in deep sleep, uses more battery). */
+  keepAwake: boolean;
   slots: SlotSettings[];
 }
 
@@ -42,6 +46,22 @@ export interface ContractSettings {
   swapRouter: string;
   quoter: string;
   swapPriorityFeeGwei: number;
+  /** Token the gauges pay out; known per chain, only needed for test chains. */
+  rewardToken?: string;
+}
+
+export const DEFAULT_CONTRACTS: ContractSettings = {
+  positionManager: AERO_POSITION_MANAGER,
+  swapRouter: AERO_SWAP_ROUTER,
+  quoter: AERO_METAQUOTER,
+  swapPriorityFeeGwei: 0,
+};
+
+/** Aero's contracts, or the ones a test stored for its local chain. */
+export function loadContracts(storage: KeyValueStorage): ContractSettings {
+  const text = storage.get(CONTRACTS_KEY);
+  if (!text) return { ...DEFAULT_CONTRACTS };
+  return { ...DEFAULT_CONTRACTS, ...(JSON.parse(text) as Partial<ContractSettings>) };
 }
 
 export class ValidationError extends Error {}
@@ -62,6 +82,7 @@ export function defaultSettings(): AppSettings {
     intervalSeconds: 60,
     maxGasGwei: 1,
     maxRebalancesPerDay: 6,
+    keepAwake: false,
     slots: [],
   };
 }
@@ -114,6 +135,7 @@ export function slotConfig(app: AppSettings, slot: SlotSettings, contracts: Cont
     swapRouter: contracts.swapRouter,
     quoter: contracts.quoter,
     swapPriorityFeeGwei: contracts.swapPriorityFeeGwei,
+    rewardToken: contracts.rewardToken,
   };
 }
 
@@ -218,6 +240,10 @@ export function applyGlobalPatch(settings: AppSettings, patch: Record<string, un
       case 'running':
         if (typeof value !== 'boolean') throw new ValidationError('An oder aus?');
         next.running = value;
+        break;
+      case 'keepAwake':
+        if (typeof value !== 'boolean') throw new ValidationError('Wach halten: an oder aus?');
+        next.keepAwake = value;
         break;
       case 'intervalSeconds':
         next.intervalSeconds = numberIn(value, 30, 3600, 'Das Prüfintervall muss zwischen 30 und 3600 Sekunden liegen.');

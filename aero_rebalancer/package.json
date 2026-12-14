@@ -12,7 +12,9 @@
     "status": "tsx src/index.ts --einmal",
     "check": "tsc --noEmit",
     "test": "tsx --test test/*.test.ts",
-    "e2e": "tsx e2e/lokaler-test.ts"
+    "e2e": "tsx e2e/lokaler-test.ts",
+    "build:web": "node scripts/build-web.mjs",
+    "test:app": "tsx e2e/app-test.ts"
   },
   "dependencies": {
     "ethers": "6.17.0",
@@ -20,6 +22,7 @@
   },
   "devDependencies": {
     "@types/node": "22.20.8",
+    "esbuild": "0.28.2",
     "typescript": "5.9.3"
   }
 }

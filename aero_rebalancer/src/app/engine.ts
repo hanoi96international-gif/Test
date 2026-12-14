@@ -66,6 +66,11 @@ export class LogBuffer {
     this.dirty = true;
   }
 
+  /** Id of the newest entry (0 if there is none yet). */
+  lastId(): number {
+    return this.nextId - 1;
+  }
+
   since(id: number): LogEntry[] {
     return this.entries.filter((entry) => entry.id > id);
   }
@@ -145,6 +150,7 @@ export class Engine {
   private networkError?: string;
   private lastNetworkError = '';
   private lastCycleAt?: number;
+  private queue: Promise<unknown> = Promise.resolve();
   private readonly signer: Wallet;
 
   constructor(
@@ -160,7 +166,30 @@ export class Engine {
   }
 
   /** One pass over all positions. Returns the seconds until the next pass should start. */
-  async runCycle(): Promise<number> {
+  runCycle(): Promise<number> {
+    return this.exclusive(() => this.cycle());
+  }
+
+  /** Reads all positions without acting on them (bot switched off, app open). */
+  refreshAll(): Promise<void> {
+    return this.exclusive(async () => {
+      try {
+        if (this.reconnectRequested || !this.provider) await this.connect();
+        this.ethBalance = await this.provider!.getBalance(this.address);
+        this.networkError = undefined;
+        this.lastNetworkError = '';
+        for (const slot of [...this.slots.values()]) {
+          if (slot.error || !this.slots.has(slot.settings.id)) continue;
+          await this.check(slot, true);
+        }
+      } catch (error) {
+        this.reportNetworkError(error);
+      }
+      this.opts.log.flush();
+    });
+  }
+
+  private async cycle(): Promise<number> {
     try {
       if (this.reconnectRequested || !this.provider) await this.connect();
       this.ethBalance = await this.provider!.getBalance(this.address);
@@ -173,14 +202,25 @@ export class Engine {
         await this.check(slot);
       }
     } catch (error) {
-      const message = describeError(error);
-      this.networkError = message;
-      if (message !== this.lastNetworkError) this.appLog('warnung', `Keine Verbindung zum Netzwerk: ${message}`);
-      this.lastNetworkError = message;
+      this.reportNetworkError(error);
     }
     this.lastCycleAt = Date.now();
     this.opts.log.flush();
     return this.nextDelay();
+  }
+
+  private reportNetworkError(error: unknown): void {
+    const message = describeError(error);
+    this.networkError = message;
+    if (message !== this.lastNetworkError) this.appLog('warnung', `Keine Verbindung zum Netzwerk: ${message}`);
+    this.lastNetworkError = message;
+  }
+
+  /** Cycles, reads and new positions run one after the other: two bots for one position must never exist. */
+  private exclusive<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(task, task);
+    this.queue = run.catch(() => undefined);
+    return run;
   }
 
   /** Short text for the notification of the background service. */
@@ -234,8 +274,12 @@ export class Engine {
 
   // ---------------------------------------------------------------- actions from the app
 
-  async addPosition(input: unknown): Promise<SlotStatus> {
+  addPosition(input: unknown): Promise<SlotStatus> {
     const positionId = parsePositionId(input);
+    return this.exclusive(() => this.add(positionId));
+  }
+
+  private async add(positionId: string): Promise<SlotStatus> {
     for (const slot of this.slots.values()) {
       if (slot.settings.positionId === positionId || slot.bot?.currentTokenId === positionId) {
         throw new ValidationError(`Position #${positionId} wird schon verwaltet.`);
@@ -334,7 +378,13 @@ export class Engine {
   /** APR of the position and of ranges for the next rebalance, read again now (also for typed-in ranges). */
   async refreshApr(id: string, extra: { below: number; above: number }[] = []): Promise<AprView | undefined> {
     const slot = this.slot(id);
-    if (!slot.bot || !this.provider) return undefined;
+    if (!slot.bot && !slot.error) {
+      await this.exclusive(async () => {
+        if (!this.provider) await this.connect();
+        if (!slot.bot) await this.check(slot, true);
+      });
+    }
+    if (!slot.bot) return undefined;
     for (const range of extra) {
       if (!(range.below > 0 && range.below < 100 && range.above > 0 && range.above <= 1000)) {
         throw new ValidationError('Range: unten zwischen 0 und 100 %, oben zwischen 0 und 1000 %.');
@@ -461,7 +511,8 @@ export class Engine {
     this.opts.platform.notify('Aero-Bot: wenig ETH für Gas', message);
   }
 
-  private async check(slot: Slot): Promise<void> {
+  /** One position: acts on it, or (readOnly, mode "aus") only reads it. */
+  private async check(slot: Slot, readOnly = false): Promise<void> {
     if (slot.error) return;
     slot.busy = true;
     try {
@@ -470,7 +521,7 @@ export class Engine {
         await bot.init();
         slot.bot = bot;
       }
-      if (slot.settings.mode === 'aus') await slot.bot.refresh();
+      if (readOnly || slot.settings.mode === 'aus') await slot.bot.refresh();
       else await slot.bot.tick();
       slot.lastError = undefined;
     } catch (error) {
