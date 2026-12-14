@@ -408,6 +408,7 @@ console.log('\n=== Bot an, Preis verlässt die Range, Rebalance ===');
 await page.locator('label.switch', { hasText: 'Bot im Hintergrund' }).click();
 await until('erster Durchlauf', async () => (await page.evaluate(() => (window as any).__cycles.end)) > 0, 60);
 assert.equal(await page.evaluate(() => (window as any).__bot.enabled), true);
+assert.match(await page.evaluate(() => (window as any).__cycles.summary), /^1 Position · alle im Bereich · APR \d/, 'APR in der Benachrichtigung');
 const old = await positionOf(firstId);
 await moveTo(old.tickUpper + 300);
 const stateKey = `position/pos-${firstId}`;

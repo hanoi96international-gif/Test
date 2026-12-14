@@ -233,6 +233,19 @@ export class Engine {
     const parts = [`${slots.length} ${slots.length === 1 ? 'Position' : 'Positionen'}`];
     if (busy) parts.push(`${busy} in Arbeit`);
     else parts.push(out ? `${out} außerhalb der Range` : 'alle im Bereich');
+    // what the positions earn right now (value-weighted; out of range counts as 0 %), refreshed every check
+    let value = 0;
+    let perDay = 0;
+    for (const slot of slots) {
+      const current = slot.bot?.status().position?.apr?.current;
+      if (current?.perDayUsd === undefined || !current.valueUsd) continue;
+      value += current.valueUsd;
+      perDay += current.perDayUsd;
+    }
+    if (value > 0) {
+      const apr = ((perDay * 365) / value) * 100;
+      parts.push(`APR ${apr.toLocaleString('de-DE', { maximumFractionDigits: apr < 10 ? 1 : 0 })} %`);
+    }
     if (this.lastCycleAt) parts.push(`geprüft ${new Date(this.lastCycleAt).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' })}`);
     return parts.join(' · ');
   }

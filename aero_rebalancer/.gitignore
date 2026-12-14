@@ -15,3 +15,6 @@ android/app/src/main/assets/web/
 *.keystore
 *.apk
 *.aab
+
+# the released app is kept in the repository for download
+!release/aero-bot.apk

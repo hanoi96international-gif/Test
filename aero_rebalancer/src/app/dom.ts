@@ -80,7 +80,8 @@ export function num(value: number | undefined, digits = 2): string {
 
 export function price(value: number | undefined): string {
   if (value === undefined || !Number.isFinite(value)) return '–';
-  return value.toLocaleString('de-DE', { maximumSignificantDigits: 6 });
+  // always six significant digits, so the bounds of a range line up (3.108,83 – 3.203,50)
+  return value.toLocaleString('de-DE', { minimumSignificantDigits: 6, maximumSignificantDigits: 6 });
 }
 
 export function amount(value: number | undefined): string {

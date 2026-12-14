@@ -76,7 +76,9 @@ Wallet. Sicherer ist es, nur den privaten Schlüssel des Bot-Kontos einzugeben.
 
 ### Installieren
 
-1. Die Datei `aero-bot.apk` aufs Handy bringen (USB-Kabel, Google Drive, Download …) und antippen.
+1. Die Datei `aero-bot.apk` aufs Handy bringen und antippen. Sie liegt im Repository unter
+   `release/aero-bot.apk`: auf GitHub im Handy-Browser öffnen → „Download raw file“ (⋯-Menü oder
+   Download-Symbol). Oder per USB-Kabel, Google Drive o. ä. aufs Handy kopieren.
 2. Android fragt, ob die App, mit der du sie öffnest (Dateimanager oder Browser), Apps installieren darf:
    **„Aus dieser Quelle zulassen“** einschalten, zurück, „Installieren“.
 3. Google Play Protect warnt eventuell, weil die App nicht aus dem Play Store kommt:
@@ -110,8 +112,11 @@ beliebig viele Positionen hinzufügen. Jede hat einen eigenen **Modus**:
 
 Oben in der App **„Bot im Hintergrund“** einschalten. Dann läuft ein Hintergrunddienst mit einer festen
 Benachrichtigung, und Android weckt den Bot im eingestellten Intervall: bei geschlossener App, bei
-gesperrtem Bildschirm und nach einem Neustart des Handys. Darunter stehen die Berechtigungen, die der Bot
-dafür braucht, jeweils mit einem Knopf, der direkt zur passenden Einstellung führt:
+gesperrtem Bildschirm und nach einem Neustart des Handys. Die Benachrichtigung zeigt nach jeder Prüfung den
+Stand, z. B. „2 Positionen · alle im Bereich · APR 383 % · geprüft 14:05“.
+
+Unter dem Schalter stehen die Berechtigungen, die der Bot dafür braucht, jeweils mit einem Knopf, der direkt
+zur passenden Einstellung führt:
 
 | Berechtigung | Wozu |
 |---|---|

@@ -78,7 +78,7 @@ final class EngineHost {
         if (webView != null) return webView;
         Activity visible = activity;
         context = new MutableContextWrapper(visible != null ? visible : app);
-        WebView view = new WebView(context);
+        WebView view = new PrivateWebView(context);
         WebSettings settings = view.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(false);

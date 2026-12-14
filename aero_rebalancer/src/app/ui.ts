@@ -1133,6 +1133,8 @@ export class AppUi {
   toast(text: string, error = false): void {
     const item = h('div', { class: `toast${error ? ' bad' : ''}` }, text);
     this.toastBox.appendChild(item);
+    // at most two at a time, so they never pile up over a dialog
+    while (this.toastBox.children.length > 2) this.toastBox.firstElementChild!.remove();
     setTimeout(() => item.remove(), error ? 7000 : 3500);
   }
 
