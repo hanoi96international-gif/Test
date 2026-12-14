@@ -86,6 +86,9 @@ export interface Deployment {
   router: Contract;
   quoter: Contract;
   gaugeFactory: Contract;
+  gaugeTape: Contract;
+  /** MockPoolTape: `setFeeRate(pool, fee0PerSecond, fee1PerSecond)` sets what the APR reader sees as fees. */
+  poolTape: Contract;
 }
 
 export async function deployAero(rpcUrl: string): Promise<Deployment> {
@@ -159,7 +162,14 @@ export async function deployAero(rpcUrl: string): Promise<Deployment> {
   ]);
   await (await registry.registerFactories(await gaugeFactory.getAddress(), await factory.getAddress())).wait();
 
-  return { provider, deployer, weth, usdc, aero, registry, voter, factory, npm, router, quoter, gaugeFactory };
+  // Tapes the APR is read from: Aero's gauge tape, and a stand-in for the pool tape (its source is not public).
+  // Like on the real chains, every gauge settle then also writes to the gauge tape.
+  const gaugeTape = await deploy(deployer, 'CLGaugeTape', [me, [await gaugeFactory.getAddress()]]);
+  await (await gaugeFactory.setClGaugeTape(await gaugeTape.getAddress(), 300_000)).wait();
+  const poolTape = await deploy(deployer, 'Mocks', [], {}, 'MockPoolTape');
+  await (await factory.setClPoolTape(await poolTape.getAddress())).wait();
+
+  return { provider, deployer, weth, usdc, aero, registry, voter, factory, npm, router, quoter, gaugeFactory, gaugeTape, poolTape };
 }
 
 /** Creates a pool with a gauge. Price is token1 per token0 in human units. */

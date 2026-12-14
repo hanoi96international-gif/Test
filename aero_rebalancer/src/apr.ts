@@ -172,7 +172,10 @@ export class AprReader {
           cumulativeFee0: bigint;
           cumulativeFee1: bigint;
         }[];
-        const seconds = Number(now!.blockTimestamp) - Number(then!.blockTimestamp) || window;
+        // zeroed observations: the tape has no history for the pool (yet) or not that far back
+        if (Number(now!.blockTimestamp) === 0) return undefined;
+        if (Number(then!.blockTimestamp) === 0) continue;
+        const seconds = Number(now!.blockTimestamp) - Number(then!.blockTimestamp);
         if (seconds < 600) continue;
         const fee0 = now!.cumulativeFee0 - then!.cumulativeFee0;
         const fee1 = now!.cumulativeFee1 - then!.cumulativeFee1;

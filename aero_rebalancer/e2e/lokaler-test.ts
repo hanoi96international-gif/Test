@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { Contract, JsonRpcProvider, MaxUint256, Wallet, getAddress, parseUnits, type Signer } from 'ethers';
 import { Chain } from '../src/chain.ts';
 import { readConfig } from '../src/config.ts';
-import { widthTicksFromPercent } from '../src/math.ts';
+import { fileDocument } from '../src/files.ts';
+import { symmetricPercent } from '../src/math.ts';
 import type { Notifier } from '../src/notify.ts';
 import { Rebalancer } from '../src/rebalancer.ts';
 import { type BotState, StateStore } from '../src/state.ts';
@@ -203,7 +204,7 @@ class FreezingStore extends StateStore {
     path: string,
     private readonly freezeWhen: (state: BotState) => boolean,
   ) {
-    super(path);
+    super(fileDocument(path));
   }
   override save(state: BotState): void {
     if (this.frozen) throw new Error('simulierter Absturz (Prozess beendet)');
@@ -224,7 +225,7 @@ async function inProcessBot(
   p.blockBroadcast = options.blockBroadcast ?? false;
   const wallet = new Wallet(key, p);
   const out = notifier(prefix, lines);
-  const store = options.store ?? new StateStore(cfg.stateFile);
+  const store = options.store ?? new StateStore(fileDocument(cfg.stateFile));
   const bot = new Rebalancer(cfg, new Chain(p, wallet, 8453n, out.log), store, out, wallet.address);
   await bot.init();
   return bot;
@@ -376,7 +377,9 @@ const foreignB = await balances(botB.address);
   const p = await positionOf(newId);
   const now = await tick();
   assert.ok(p.tickLower <= now && now < p.tickUpper);
-  assert.equal(p.tickUpper - p.tickLower, widthTicksFromPercent(10, 100), 'Breite aus RANGE_BREITE_PROZENT');
+  // RANGE_BREITE_PROZENT=10: 10 % below to 10 % above the price at the rebalance (rounded to the tick spacing)
+  const percent = symmetricPercent(p.tickLower, p.tickUpper);
+  assert.ok(Math.abs(percent - 10) < 0.6, `±10 % aus RANGE_BREITE_PROZENT, ist ±${percent.toFixed(2)} %`);
   const after = await balances(botB.address);
   assert.equal(after[0] - foreignB[0], BigInt(state.leftover0));
   assert.equal(after[1] - foreignB[1], BigInt(state.leftover1));
@@ -427,6 +430,38 @@ console.log('\n=== D: Statusabfrage (npm run status) ===');
   assert.ok(run.output.includes('TESTMODUS') && run.output.includes('Liquidität abziehen'));
   assert.equal(statSync(stateB).mtimeMs, before, 'Statusabfrage darf die Zustandsdatei nicht schreiben');
   ok('D: Statusabfrage zeigt den Plan, sendet nichts, Zustandsdatei unverändert');
+}
+
+// ================================================================== F: compound, unstaked position
+console.log('\n=== F: Compound einer ungestakten Position (Gebühren wieder einzahlen) ===');
+{
+  const id = BigInt(readState(stateB).tokenId!);
+  const before = await positionOf(id);
+  const mid = Math.round((before.tickLower + before.tickUpper) / 2);
+  // trading fees inside the range
+  for (let i = 0; i < 3; i++) {
+    await moveTo(mid + 400);
+    await moveTo(mid - 400);
+  }
+  await moveTo(mid);
+  const lines: string[] = [];
+  const bot = await inProcessBot('F', KEYS[4]!, { ZUSTAND_DATEI: stateB, RANGE_BREITE_PROZENT: '10' }, lines);
+  bot.requestCompound();
+  await bot.tick();
+  const state = readState(stateB);
+  assert.equal(state.rebalance, undefined, 'Compound muss in einem Durchlauf fertig sein');
+  assert.equal(state.tokenId, id.toString(), 'Compound behält die Position');
+  assert.equal(state.history.at(-1)?.kind, 'compound');
+  const after = await positionOf(id);
+  assert.ok(after.liquidity > before.liquidity, 'Liquidität muss gestiegen sein');
+  assert.equal(after.tickLower, before.tickLower, 'Range bleibt (unten)');
+  assert.equal(after.tickUpper, before.tickUpper, 'Range bleibt (oben)');
+  const wallet = await balances(botB.address);
+  assert.equal(wallet[0] - foreignB[0], BigInt(state.leftover0), 'Reste stimmen (token0)');
+  assert.equal(wallet[1] - foreignB[1], BigInt(state.leftover1), 'Reste stimmen (token1)');
+  ok(`F: Gebühren eingesammelt, getauscht und in #${id} eingezahlt (Liquidität +${((Number(after.liquidity) / Number(before.liquidity) - 1) * 100).toFixed(3)} %)`);
+  // out of range again for the next scenario
+  await moveTo(after.tickLower - 200);
 }
 
 // ================================================================== E: position emptied by hand
