@@ -7,7 +7,7 @@ import { type Config, ConfigError } from '../config.ts';
 import { isInRange } from '../math.ts';
 import { type Notifier, sendTelegram, timestamp } from '../notify.ts';
 import { type PnlValue, sumProfitAndLoss } from '../pnl.ts';
-import { type BotStatus, Rebalancer } from '../rebalancer.ts';
+import { type AprView, type BotStatus, Rebalancer } from '../rebalancer.ts';
 import { StateStore } from '../state.ts';
 import { type KeyValueStorage, type Platform, PostRpcProvider, fetchChainId, hostOf } from './platform.ts';
 import {
@@ -329,6 +329,18 @@ export class Engine {
     return slot.settings.mode === 'automatisch'
       ? 'Compound angefordert. Der Bot beginnt sofort, falls die Position im Bereich ist.'
       : 'Vorschau angefordert. Sie erscheint gleich im Protokoll, es wird nichts gesendet.';
+  }
+
+  /** APR of the position and of ranges for the next rebalance, read again now (also for typed-in ranges). */
+  async refreshApr(id: string, extra: { below: number; above: number }[] = []): Promise<AprView | undefined> {
+    const slot = this.slot(id);
+    if (!slot.bot || !this.provider) return undefined;
+    for (const range of extra) {
+      if (!(range.below > 0 && range.below < 100 && range.above > 0 && range.above <= 1000)) {
+        throw new ValidationError('Range: unten zwischen 0 und 100 %, oben zwischen 0 und 1000 %.');
+      }
+    }
+    return slot.bot.refreshApr(extra);
   }
 
   resume(id: string): void {

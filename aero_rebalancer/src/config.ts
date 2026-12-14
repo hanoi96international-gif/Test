@@ -38,6 +38,8 @@ export interface Config {
   swapRouter: string;
   quoter: string;
   swapPriorityFeeGwei: number;
+  /** Token the gauges pay out; known per chain, only needed for test chains. */
+  rewardToken?: string;
 }
 
 export class ConfigError extends Error {}
@@ -103,6 +105,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
     swapRouter: optionalAddress(env.ROUTER_ADRESSE, 'ROUTER_ADRESSE') ?? AERO_SWAP_ROUTER,
     quoter: optionalAddress(env.QUOTER_ADRESSE, 'QUOTER_ADRESSE') ?? AERO_METAQUOTER,
     swapPriorityFeeGwei: nonNegative(env.SWAP_PRIORITY_FEE_GWEI, 0, 'SWAP_PRIORITY_FEE_GWEI'),
+    rewardToken: optionalAddress(env.AERO_TOKEN_ADRESSE, 'AERO_TOKEN_ADRESSE'),
   };
 }
 

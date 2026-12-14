@@ -29,6 +29,7 @@ import {
   mintedTokenId,
   netTokenFlow,
 } from './chain.ts';
+import { type Apr, AprReader, type Prices, REWARD_TOKENS, aprOf, liquidityUnitValue } from './apr.ts';
 import { type Config, ConfigError } from './config.ts';
 import {
   amountsForLiquidity,
@@ -130,6 +131,32 @@ export interface RangeView {
   widthPercent: number;
 }
 
+/** Range presets the app shows with their APR (like aero.xyz). */
+export const APR_PRESETS = [0.5, 1.5, 3.5];
+
+export interface AprRange extends RangeView {
+  below: number;
+  above: number;
+  aero?: number;
+  fees?: number;
+  /** Where the range comes from: preset, the start position, the manual setting or a value typed in the app. */
+  source: 'vorschlag' | 'start' | 'manuell' | 'eingabe';
+}
+
+/** APR of the position and of possible ranges for the next rebalance. */
+export interface AprView {
+  updatedAt: number;
+  rewardSymbol: string;
+  /** What the position earns now: AERO if staked, fees if not, nothing out of range. */
+  current: Apr & { earning: 'aero' | 'gebuehren' | 'nichts'; perDayUsd?: number; valueUsd?: number };
+  ranges: AprRange[];
+  /** Value the range figures are computed for (the position, or 1000 $ for an empty one). */
+  referenceUsd?: number;
+  /** Length of the measuring window of emissions and fees in hours. */
+  windowHours?: number;
+  notes: string[];
+}
+
 /** What the app shows about a position. Amounts and prices in human units. */
 export interface PositionView {
   tokenId: string;
@@ -162,6 +189,7 @@ export interface PositionView {
   totalValue?: number;
   unit?: string;
   pnl?: PnlValue[];
+  apr?: AprView;
   updatedAt: number;
 }
 
@@ -241,6 +269,7 @@ export class Rebalancer {
   private readonly quoter: Contract;
   private factory?: Contract;
   private oracle?: PriceOracle;
+  private aprReader?: AprReader;
   private spacings?: number[];
   private readonly tokens = new Map<string, TokenInfo>();
   private readonly pools = new Map<string, PoolMeta>();
@@ -287,6 +316,7 @@ export class Rebalancer {
     }
     this.factory = new Contract(factoryAddress, FACTORY_ABI, provider);
     this.oracle = new PriceOracle(provider, this.factory, this.chain.chainId);
+    this.aprReader = new AprReader(provider, factoryAddress);
 
     this.state = this.store.load();
     const configured = this.cfg.positionId?.toString();
@@ -348,6 +378,12 @@ export class Rebalancer {
     );
     this.out.log(`Guthaben für Gas: ${formatUnits(balance, 18)}`);
     await this.buildView(position, meta, pool);
+    const apr = this.view?.apr;
+    if (apr && (apr.current.aero !== undefined || apr.current.fees !== undefined)) {
+      this.out.log(
+        `APR jetzt: AERO-Rewards (gestaked) ${formatApr(apr.current.aero)}, Handelsgebühren (ungestaked) ${formatApr(apr.current.fees)}`,
+      );
+    }
     if (this.state.rebalance) {
       this.out.log(
         `Ein unterbrochener ${this.operationName(this.state.rebalance)} wird fortgesetzt ` +
@@ -580,6 +616,17 @@ export class Rebalancer {
     };
   }
 
+  /** Reads the APR again (button and timer in the app), also for ranges typed in the app. */
+  async refreshApr(extra: { below: number; above: number }[] = []): Promise<AprView | undefined> {
+    if (!this.state.tokenId || !this.aprReader) return undefined;
+    const position = await this.readPosition(BigInt(this.state.tokenId));
+    const meta = await this.poolMeta(position.pool);
+    const pool = await this.readPool(position.pool);
+    const apr = await this.aprView(position, meta, pool, extra);
+    if (this.view && this.view.tokenId === position.tokenId.toString()) this.view.apr = apr;
+    return apr;
+  }
+
   // ---------------------------------------------------------------- compound
 
   /** True if fees or rewards should go back into the position now. */
@@ -677,7 +724,9 @@ export class Rebalancer {
       startedAt: Date.now(),
       pool: position.pool,
       gauge: position.gauge,
-      stakeAfter: position.staked,
+      // the stake setting applies from the next compound on
+      stakeAfter:
+        position.gauge !== ZeroAddress && (this.cfg.stake === 'ja' || (this.cfg.stake === 'auto' && position.staked)),
       step: position.staked ? 'unstake' : 'collect',
       // leftovers of earlier rebalances go into the position as well
       budget0: min(BigInt(this.state.leftover0), balance0).toString(),
@@ -1601,6 +1650,13 @@ export class Rebalancer {
       }
     }
 
+    let apr: AprView | undefined;
+    try {
+      apr = await this.aprView(position, meta, pool);
+    } catch (error) {
+      apr = this.view?.apr;
+      this.throttledLog(`APR konnte nicht gelesen werden: ${describeError(error)}`);
+    }
     const start = this.state.start;
     const percents = this.rangePercents(position.tickLower, position.tickUpper);
     const next = rangeFromPercent(pool.tick, meta.tickSpacing, percents.below, percents.above);
@@ -1632,7 +1688,112 @@ export class Rebalancer {
       totalValue,
       unit: stats?.unit,
       pnl,
+      apr,
       updatedAt: now,
+    };
+  }
+
+  private rewardTokenAddress(): string | undefined {
+    return this.cfg.rewardToken ?? this.state.rewardToken ?? REWARD_TOKENS[this.chain.chainId.toString()];
+  }
+
+  private async aprView(
+    position: PositionData,
+    meta: PoolMeta,
+    pool: PoolView,
+    extra: { below: number; above: number }[] = [],
+  ): Promise<AprView> {
+    const oracle = this.oracle!;
+    const notes: string[] = [];
+    const rewardAddress = this.rewardTokenAddress();
+    const reward = rewardAddress ? await this.tokenInfo(getAddress(rewardAddress)).catch(() => undefined) : undefined;
+    const [rates, usd0, usd1, rewardUsd] = await Promise.all([
+      this.aprReader!.rates(position.pool, position.gauge),
+      oracle.usd(meta.token0.address),
+      oracle.usd(meta.token1.address),
+      reward ? oracle.usd(reward.address).catch(() => undefined) : Promise.resolve(undefined),
+    ]);
+    const view: AprView = {
+      updatedAt: Date.now(),
+      rewardSymbol: reward?.symbol ?? 'AERO',
+      current: { earning: 'nichts' },
+      ranges: [],
+      notes,
+    };
+    if (position.gauge === ZeroAddress) notes.push('Der Pool hat kein Gauge: keine AERO-Rewards, nur Handelsgebühren.');
+    else if (rates.emissionsPerSecond === undefined) notes.push('AERO-APR: das Gauge-Tape liefert für diesen Pool noch keine Daten.');
+    else if (rewardUsd === undefined) notes.push(`AERO-APR: kein Dollarpreis für ${view.rewardSymbol} auf dieser Chain.`);
+    if (rates.fees0PerSecond === undefined) notes.push('Gebühren-APR: das Pool-Tape liefert für diesen Pool keine Daten.');
+    if (usd0 === undefined || usd1 === undefined) {
+      notes.push(`Kein Dollarpreis für ${meta.token0.symbol}/${meta.token1.symbol}: APR nicht berechenbar.`);
+      return view;
+    }
+    const windows = [rates.emissionWindow, rates.feeWindow].filter((w): w is number => w !== undefined);
+    if (windows.length) view.windowHours = Math.round(Math.min(...windows) / 360) / 10;
+    const prices: Prices = {
+      usd0,
+      usd1,
+      decimals0: meta.token0.decimals,
+      decimals1: meta.token1.decimals,
+      rewardUsd,
+      rewardDecimals: reward?.decimals ?? 18,
+    };
+    const sqrtP = sqrtPriceX96ToNumber(pool.sqrtPriceX96);
+    const liquidity = Number(position.liquidity);
+    const inRange = isInRange(pool.tick, position.tickLower, position.tickUpper);
+    const ownValue = liquidity * liquidityUnitValue(sqrtP, position.tickLower, position.tickUpper, prices);
+    // the pool's liquidity at the current tick without this position (a new range replaces it)
+    const otherActive = rates.liquidity - (inRange ? liquidity : 0);
+    const otherStaked = rates.stakedLiquidity - (inRange && position.staked ? liquidity : 0);
+    const current = aprOf(liquidity, ownValue, inRange, otherActive, otherStaked, rates, prices);
+    const earning = liquidity === 0 || !inRange ? 'nichts' : position.staked ? 'aero' : 'gebuehren';
+    const earnedApr = earning === 'aero' ? current.aero : earning === 'gebuehren' ? current.fees : 0;
+    view.current = {
+      ...current,
+      earning,
+      valueUsd: ownValue,
+      perDayUsd: earnedApr === undefined ? undefined : (earnedApr / 100 / 365) * ownValue,
+    };
+
+    const reference = ownValue > 1 ? ownValue : 1000;
+    view.referenceUsd = reference;
+    const wanted: { below: number; above: number; source: AprRange['source'] }[] = APR_PRESETS.map((p) => ({
+      below: p,
+      above: p,
+      source: 'vorschlag' as const,
+    }));
+    const startPercent = this.state.start?.percent;
+    if (startPercent !== undefined) wanted.push({ below: startPercent, above: startPercent, source: 'start' });
+    if (this.cfg.range) wanted.push({ ...this.cfg.range, source: 'manuell' });
+    for (const range of extra) wanted.push({ ...range, source: 'eingabe' });
+    const seen = new Set<string>();
+    for (const range of wanted) {
+      if (!(range.below > 0 && range.below < 100 && range.above > 0)) continue;
+      const key = `${range.below.toFixed(4)}/${range.above.toFixed(4)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const ticks = rangeFromPercent(pool.tick, meta.tickSpacing, range.below, range.above);
+      const unit = liquidityUnitValue(sqrtP, ticks.tickLower, ticks.tickUpper, prices);
+      const hypothetical = unit > 0 ? reference / unit : 0;
+      const apr = aprOf(hypothetical, reference, true, otherActive, otherStaked, rates, prices);
+      view.ranges.push({
+        ...this.rangeView(meta, ticks.tickLower, ticks.tickUpper),
+        below: range.below,
+        above: range.above,
+        source: range.source,
+        ...apr,
+      });
+    }
+    return view;
+  }
+
+  private rangeView(meta: PoolMeta, tickLower: number, tickUpper: number): RangeView {
+    return {
+      tickLower,
+      tickUpper,
+      priceLower: humanPrice(sqrtPriceAtTick(tickLower), meta.token0.decimals, meta.token1.decimals),
+      priceUpper: humanPrice(sqrtPriceAtTick(tickUpper), meta.token0.decimals, meta.token1.decimals),
+      widthPercent: rangeWidthPercent(tickLower, tickUpper),
     };
   }
 
@@ -1882,6 +2043,10 @@ function formatPrice(value: number): string {
 
 function formatNumber(value: number): string {
   return value.toLocaleString('de-DE', { maximumFractionDigits: 2 });
+}
+
+function formatApr(value: number | undefined): string {
+  return value === undefined ? 'unbekannt' : `${value.toLocaleString('de-DE', { maximumFractionDigits: value < 10 ? 2 : 0 })} %`;
 }
 
 function formatUsd(value: number): string {
