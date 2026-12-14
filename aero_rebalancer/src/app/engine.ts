@@ -348,10 +348,16 @@ export class Engine {
     this.wake();
   }
 
-  removePosition(id: string): void {
+  /** True if a rebalance or compound of this position is not finished (also when its bot is not loaded). */
+  positionRebalanceOpen(id: string): boolean {
+    return this.slotRebalanceOpen(this.slot(id));
+  }
+
+  /** `force`: also during an open rebalance (the user confirmed that its tokens stay in the wallet unmanaged). */
+  removePosition(id: string, force = false): void {
     const slot = this.slot(id);
     if (slot.busy) throw new ValidationError('Der Bot prüft diese Position gerade. Versuch es in ein paar Sekunden noch mal.');
-    if (this.slotRebalanceOpen(slot)) {
+    if (!force && this.slotRebalanceOpen(slot)) {
       throw new ValidationError('Während eines Rebalance oder Compound kann die Position nicht entfernt werden. Lass ihn erst fertig laufen.');
     }
     this.slots.delete(id);
@@ -464,7 +470,8 @@ export class Engine {
     };
     const found: FoundPosition[] = [];
     const count = Number(await npm.balanceOf(this.address));
-    for (let index = 0; index < Math.min(count, 50); index++) {
+    // every rebalance leaves an empty NFT behind: look at the newest first (they are appended at the end)
+    for (let index = count - 1; index >= Math.max(0, count - 100); index--) {
       const tokenId: bigint = await npm.tokenOfOwnerByIndex(this.address, index);
       if (managed.has(tokenId.toString())) continue;
       const position = await npm.positions(tokenId);

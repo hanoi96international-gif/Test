@@ -52,6 +52,17 @@ test('old samples are thinned to one a day, the first one stays', () => {
   assert.equal(profitAndLoss(stats, 2000, now).find((entry) => entry.key === 'gesamt')!.amount, 1000);
 });
 
+test('after years of samples the cap still keeps the first one (base of "Gesamt")', () => {
+  const stats = emptyStats('USD', 0);
+  for (let day = 0; day <= 1100; day++) addSample(stats, 1000 + day, day * DAY);
+  const now = 1100 * DAY;
+  assert.ok(stats.samples.length <= 1000, `${stats.samples.length} samples`);
+  assert.equal(stats.samples[0]!.t, 0);
+  const gesamt = profitAndLoss(stats, 3000, now).find((entry) => entry.key === 'gesamt')!;
+  assert.equal(gesamt.base, 1000);
+  assert.equal(gesamt.amount, 2000);
+});
+
 test('sum over positions adds amounts and bases', () => {
   const a = emptyStats('USD', 0);
   addSample(a, 100, 0);

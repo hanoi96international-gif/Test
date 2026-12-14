@@ -78,6 +78,8 @@ const COMPOUND_GAS_STAKED = 2_200_000n;
  */
 const GAUGE_SETTLE_GAS = 300_000n;
 const SETTLING_KINDS: ReadonlySet<TxKind> = new Set(['unstake', 'swap', 'swapReward', 'stake']);
+/** Position NFTs looked at when searching the wallet for the position (newest first). */
+const DISCOVERY_LIMIT = 200;
 
 export const STEP_NAMES: Record<Step, string> = {
   unstake: 'aus dem Gauge holen',
@@ -179,6 +181,8 @@ export interface PositionView {
   value: number;
   /** Rewards the gauge would pay out now (staked positions only). */
   rewards?: number;
+  /** Fees or rewards could not be read this time (RPC hiccup): unknown, not zero. */
+  earningsUnknown?: boolean;
   rewardSymbol?: string;
   start?: RangeView & { percent: number };
   /** Range the next rebalance would use at the current price. */
@@ -280,7 +284,8 @@ export class Rebalancer {
   private limitNotified = false;
   private quoterWarned = false;
   private lastHeartbeat = 0;
-  private lastThrottled = { message: '', at: 0 };
+  /** When a repeated message was last logged, by key (messages with changing numbers keep one key). */
+  private throttled = new Map<string, number>();
   private manualRequested = false;
   private compoundRequested = false;
   private view?: PositionView;
@@ -319,6 +324,20 @@ export class Rebalancer {
     this.aprReader = new AprReader(provider, factoryAddress);
 
     this.state = this.store.load();
+    const chainId = this.chain.chainId.toString();
+    const account = getAddress(this.account);
+    const otherChain = this.state.chainId !== undefined && this.state.chainId !== chainId;
+    const otherWallet = this.state.account !== undefined && this.state.account !== account;
+    if (otherChain || otherWallet) {
+      if (this.state.rebalance) {
+        throw new ConfigError(
+          `Hier ist noch ein Rebalance offen, der zu ${otherChain ? `Chain ${this.state.chainId}` : `Wallet ${this.state.account}`} gehört. ` +
+            `Er kann nur dort fertig laufen: wechsle zurück zu ${otherChain ? 'diesem Netzwerk' : 'dieser Wallet'}.`,
+        );
+      }
+      // another wallet or chain: nothing of the old state applies (position, leftovers, profit and loss)
+      this.state = emptyState();
+    }
     const configured = this.cfg.positionId?.toString();
     if (configured && configured !== this.state.configuredPositionId) {
       if (this.state.rebalance) {
@@ -329,6 +348,8 @@ export class Rebalancer {
       }
       this.state = { ...emptyState(), configuredPositionId: configured, tokenId: configured };
     }
+    this.state.chainId = chainId;
+    this.state.account = account;
     if (!this.state.tokenId) {
       const found = await this.findPosition();
       this.state.tokenId = found.toString();
@@ -463,6 +484,7 @@ export class Rebalancer {
         this.throttledLog(
           `Aus dem Bereich seit ${waitedMinutes.toFixed(1)} min. Rebalance nach ${this.cfg.waitMinutes} min, ` +
             'falls der Preis nicht zurückkommt.',
+          'out-of-range-wait',
         );
         return;
       }
@@ -554,7 +576,7 @@ export class Rebalancer {
     this.paused = undefined;
     this.failures = 0;
     this.lastHeartbeat = 0;
-    this.lastThrottled = { message: '', at: 0 };
+    this.throttled.clear();
     if (this.state.rebalance?.retryAt) {
       this.state.rebalance.retryAt = undefined;
       this.save();
@@ -638,6 +660,10 @@ export class Rebalancer {
       if (now - (this.state.lastCompoundAt ?? 0) < this.cfg.compoundHours * HOUR_MS) return false;
     }
     const view = this.view!;
+    if (view.earningsUnknown) {
+      this.throttledLog('Compound: Gebühren bzw. Rewards ließen sich gerade nicht lesen, ich versuche es beim nächsten Durchlauf.');
+      return false;
+    }
     const nothing = position.staked ? !(view.rewards && view.rewards > 0) : !(view.fees0 > 0 || view.fees1 > 0);
     if (nothing) {
       this.compoundRequested = false;
@@ -663,10 +689,12 @@ export class Rebalancer {
     }
     if (!manual) {
       const worth = await this.compoundWorth(position, meta);
+      if (!worth) this.out.log('Compound: Dollarwert der Erträge unbekannt (kein Preis), ich compounde trotzdem nach Plan.');
       if (worth && worth.value < 2 * worth.gas) {
         this.throttledLog(
           `Compound lohnt sich noch nicht: Erträge ca. ${formatUsd(worth.value)}, Gas ca. ${formatUsd(worth.gas)}. ` +
             'Ich warte, bis mehr zusammengekommen ist.',
+          'compound-not-worth',
         );
         return false;
       }
@@ -683,8 +711,8 @@ export class Rebalancer {
     if (ethUsd === undefined) return undefined;
     let value: number | undefined;
     if (position.staked) {
-      const reward = this.state.rewardToken;
-      const usd = reward ? await oracle.usd(reward) : undefined;
+      const reward = this.rewardTokenAddress();
+      const usd = reward ? await oracle.usd(getAddress(reward)).catch(() => undefined) : undefined;
       if (usd !== undefined) value = (view.rewards ?? 0) * usd;
     } else {
       const [usd0, usd1] = await Promise.all([oracle.usd(meta.token0.address), oracle.usd(meta.token1.address)]);
@@ -926,6 +954,14 @@ export class Rebalancer {
     }
     const next: Step = rb.kind === 'compound' ? 'increase' : 'mint';
     if (BigInt(rb.budget0) === 0n && BigInt(rb.budget1) === 0n) {
+      rb.step = next;
+      this.save();
+      return;
+    }
+    if (rb.kind === 'compound' && !isInRange(pool.tick, range.tickLower, range.tickUpper)) {
+      // the price left the range during the compound: a swap now would be undone by the coming rebalance,
+      // the increase takes what fits and keeps the rest as leftovers for that rebalance
+      this.out.log('Der Preis ist gerade außerhalb der Range: Compound ohne Tausch, der nächste Rebalance verteilt den Rest.');
       rb.step = next;
       this.save();
       return;
@@ -1293,10 +1329,16 @@ export class Rebalancer {
         await this.complete(rb, pending.kind, result.receipt);
         return true;
       case 'reverted':
+        await this.recordGas(result.receipt);
         rb.pendingTx = undefined;
         this.save();
         throw new RevertedError(pending.hash, this.chain.txLink(pending.hash));
       case 'dropped':
+        // replaced by the cancel transaction: its gas is paid
+        if (pending.cancelHash) {
+          const cancel = await this.chain.provider.getTransactionReceipt(pending.cancelHash).catch(() => null);
+          if (cancel) await this.recordGas(cancel);
+        }
         rb.pendingTx = undefined;
         // a swap with the minimal priority fee that never got in (busy chain): next time with the normal fee
         if (pending.kind === 'swap' || pending.kind === 'swapReward') rb.normalSwapTip = true;
@@ -1310,6 +1352,7 @@ export class Rebalancer {
         if (!pending.cancelSentAt && Date.now() - pending.sentAt > STUCK_MS) {
           const hash = await this.chain.cancel(pending);
           pending.cancelSentAt = Date.now();
+          pending.cancelHash = hash;
           this.save();
           this.out.warn(`Transaktion hängt seit über 15 min. Ersatz-Transaktion zum Abbrechen: ${this.chain.txLink(hash)}`);
         } else {
@@ -1342,6 +1385,7 @@ export class Rebalancer {
       });
     } catch (error) {
       if (error instanceof RevertedError) {
+        if (error.receipt) await this.recordGas(error.receipt);
         rb.pendingTx = undefined;
         this.save();
       }
@@ -1593,6 +1637,7 @@ export class Rebalancer {
 
     let fees0 = 0;
     let fees1 = 0;
+    let earningsUnknown = false;
     if (!position.staked && position.liquidity > 0n && position.owner === this.account) {
       try {
         const owed = await this.npm.collect.staticCall(
@@ -1602,20 +1647,21 @@ export class Rebalancer {
         fees0 = Number(formatUnits(owed.amount0, dec0));
         fees1 = Number(formatUnits(owed.amount1, dec1));
       } catch {
-        // not essential for the status
+        earningsUnknown = true; // shown as 0, but the compound must not take it for "nothing to do"
       }
     }
     let rewards: number | undefined;
     let rewardSymbol: string | undefined;
     let penaltyEndBlock: string | undefined;
-    const reward = this.state.rewardToken ? await this.tokenInfo(this.state.rewardToken) : undefined;
+    const rewardAddress = this.rewardTokenAddress();
+    const reward = rewardAddress ? await this.tokenInfo(getAddress(rewardAddress)).catch(() => undefined) : undefined;
     if (position.staked) {
       try {
         const gauge = new Contract(position.gauge, GAUGE_ABI, this.chain.provider);
         rewards = Number(formatUnits(await gauge.earned(this.account, [position.tokenId]), reward?.decimals ?? 18));
         rewardSymbol = reward?.symbol ?? 'AERO';
       } catch {
-        // not essential for the status
+        earningsUnknown = true;
       }
       const window = await this.penaltyWindow(position, true);
       if (window && window.blocksLeft > 0n) penaltyEndBlock = window.endBlock.toString();
@@ -1643,9 +1689,12 @@ export class Rebalancer {
       }
       const busy = this.state.rebalance !== undefined || position.liquidity === 0n;
       if (totalValue !== undefined && !busy) {
-        const count = stats.samples.length;
-        addSample(stats, totalValue, now);
-        if (stats.samples.length !== count || stats.samples.at(-1)?.t === now) this.save();
+        // a value without the fees or rewards that could not be read is too low: shown, but not recorded
+        if (!earningsUnknown) {
+          const count = stats.samples.length;
+          addSample(stats, totalValue, now);
+          if (stats.samples.length !== count || stats.samples.at(-1)?.t === now) this.save();
+        }
         pnl = profitAndLoss(stats, totalValue, now);
       }
     }
@@ -1655,7 +1704,7 @@ export class Rebalancer {
       apr = await this.aprView(position, meta, pool);
     } catch (error) {
       apr = this.view?.apr;
-      this.throttledLog(`APR konnte nicht gelesen werden: ${describeError(error)}`);
+      this.throttledLog(`APR konnte nicht gelesen werden: ${describeError(error)}`, 'apr-failed');
     }
     const start = this.state.start;
     const percents = this.rangePercents(position.tickLower, position.tickUpper);
@@ -1678,6 +1727,7 @@ export class Rebalancer {
       fees1,
       value: (amount0 + fees0) * price + amount1 + fees1,
       rewards,
+      earningsUnknown,
       rewardSymbol,
       start: start && {
         ...rangeView(start.tickLower, start.tickUpper),
@@ -1839,7 +1889,8 @@ export class Rebalancer {
   private async findPosition(): Promise<bigint> {
     const candidates: bigint[] = [];
     const count = Number(await this.npm.balanceOf(this.account));
-    for (let index = 0; index < Math.min(count, 100); index++) {
+    // every rebalance leaves an empty NFT behind: look at the newest first (they are appended at the end)
+    for (let index = count - 1; index >= Math.max(0, count - DISCOVERY_LIMIT); index--) {
       const tokenId: bigint = await this.npm.tokenOfOwnerByIndex(this.account, index);
       const position = await this.npm.positions(tokenId);
       if (position.liquidity === 0n) continue;
@@ -1977,7 +2028,10 @@ export class Rebalancer {
     if (this.cfg.maxGasGwei <= 0) return true;
     const baseFee = await this.chain.baseFee();
     if (baseFee <= parseUnits(this.cfg.maxGasGwei.toFixed(9), 'gwei')) return true;
-    this.throttledLog(`Gas gerade zu teuer (${formatUnits(baseFee, 'gwei')} gwei, Grenze ${this.cfg.maxGasGwei} gwei). Ich warte.`);
+    this.throttledLog(
+      `Gas gerade zu teuer (${formatUnits(baseFee, 'gwei')} gwei, Grenze ${this.cfg.maxGasGwei} gwei). Ich warte.`,
+      'gas-too-high',
+    );
     return false;
   }
 
@@ -2027,10 +2081,13 @@ export class Rebalancer {
     this.out.log(message);
   }
 
-  private throttledLog(message: string): void {
+  /** Logs a repeated message at most every 5 minutes; key groups messages that differ only in numbers. */
+  private throttledLog(message: string, key = message): void {
     const now = Date.now();
-    if (message === this.lastThrottled.message && now - this.lastThrottled.at < 5 * 60_000) return;
-    this.lastThrottled = { message, at: now };
+    const last = this.throttled.get(key);
+    if (last !== undefined && now - last < 5 * 60_000) return;
+    if (this.throttled.size > 50) this.throttled.clear();
+    this.throttled.set(key, now);
     this.out.log(message);
   }
 

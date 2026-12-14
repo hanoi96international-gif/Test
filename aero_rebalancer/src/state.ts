@@ -11,6 +11,8 @@ export interface PendingTx {
   maxFeePerGas: string;
   maxPriorityFeePerGas: string;
   cancelSentAt?: number;
+  /** Hash of that replacement, to book its gas. */
+  cancelHash?: string;
 }
 
 /** A rebalance (new position in a new range) or a compound (fees and rewards back into the same position). */
@@ -79,6 +81,9 @@ export interface Stats {
 
 export interface BotState {
   version: 1;
+  /** Chain and wallet the state belongs to: an open rebalance must never continue on another one. */
+  chainId?: string;
+  account?: string;
   /** POSITION_ID from the .env at the time this state was created. */
   configuredPositionId?: string;
   /** Position currently managed (changes after every rebalance). */

@@ -3,6 +3,7 @@ import type { Stats } from './state.ts';
 
 const HOUR = 60 * 60_000;
 const DAY = 24 * HOUR;
+const MAX_SAMPLES = 1000;
 
 export const INTERVALS = [
   { key: 'tag', label: '1 Tag', ms: DAY },
@@ -47,7 +48,9 @@ function thin(samples: Stats['samples'], now: number): Stats['samples'] {
   const first = samples[0];
   const kept = [...perDay.values()];
   if (first && now - first.t > 2 * DAY && kept[0] !== first) kept.unshift(first);
-  return [...kept, ...recent].slice(-1000);
+  const result = [...kept, ...recent];
+  // capped, but never without the first sample
+  return result.length > MAX_SAMPLES ? [result[0]!, ...result.slice(-(MAX_SAMPLES - 1))] : result;
 }
 
 /** Profit or loss for each interval, with `current` as the value now. */

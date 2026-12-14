@@ -55,7 +55,12 @@ export class PendingError extends Error {
 }
 
 export class RevertedError extends Error {
-  constructor(readonly hash: string, link: string) {
+  constructor(
+    readonly hash: string,
+    link: string,
+    /** Receipt of the reverted transaction: its gas is paid all the same. */
+    readonly receipt?: TransactionReceipt,
+  ) {
     super(`Transaktion ist fehlgeschlagen (Revert): ${link}`);
   }
 }
@@ -143,7 +148,7 @@ export class Chain {
     this.log(`${options.label}: gesendet ${this.txLink(hash)}`);
     const receipt = await this.waitForReceipt(hash, 3 * 60_000);
     if (!receipt) throw new PendingError(hash);
-    if (receipt.status !== 1) throw new RevertedError(hash, this.txLink(hash));
+    if (receipt.status !== 1) throw new RevertedError(hash, this.txLink(hash), receipt);
     return receipt;
   }
 

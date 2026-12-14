@@ -366,6 +366,13 @@ const foreignB = await balances(botB.address);
   assert.equal((await provider.getTransactionReceipt(state.rebalance!.pendingTx!.hash))?.status, 1);
   ok('B: Neustart sendet die gespeicherte Transaktion; Absturz direkt nach dem Swap');
 
+  // another wallet must not take over the open rebalance (app: key entered again after the vault was lost)
+  await assert.rejects(inProcessBot('B-fremd', KEYS[5]!, extra, lines), /Rebalance offen, der zu Wallet 0x[0-9a-fA-F]{40} gehört/);
+  assert.equal(readState(stateB).rebalance?.pendingTx?.kind, 'swap', 'Zustand unverändert');
+  assert.equal(readState(stateB).account, botB.address);
+  assert.equal(readState(stateB).chainId, '8453');
+  ok('B: eine andere Wallet übernimmt den offenen Rebalance nicht');
+
   // 3) restart, must pick up the swap result and finish
   const run3 = await inProcessBot('B3', KEYS[4]!, extra, lines);
   await run3.tick();

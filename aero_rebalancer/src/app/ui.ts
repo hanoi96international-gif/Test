@@ -471,10 +471,17 @@ export class AppUi {
         {
           type: 'button',
           class: 'danger-link',
-          onclick: () =>
-            this.confirm('Position entfernen?', 'Der Bot verwaltet sie dann nicht mehr. Die Position selbst bleibt, wie sie ist.', 'Entfernen', () =>
-              this.act(() => this.engine!.removePosition(slot.id), 'Entfernt.'),
-            ),
+          onclick: () => {
+            const open = this.engine!.positionRebalanceOpen(slot.id);
+            this.confirm(
+              'Position entfernen?',
+              open
+                ? 'Bei dieser Position ist ein Rebalance oder Compound noch nicht fertig. Entfernst du sie jetzt, bleiben die schon abgezogenen Token im Wallet liegen und der Bot kümmert sich nicht mehr darum. Lass ihn besser erst fertig laufen.'
+                : 'Der Bot verwaltet sie dann nicht mehr. Die Position selbst bleibt, wie sie ist.',
+              open ? 'Trotzdem entfernen' : 'Entfernen',
+              () => this.act(() => this.engine!.removePosition(slot.id, open), 'Entfernt.'),
+            );
+          },
         },
         'Entfernen',
       ),
