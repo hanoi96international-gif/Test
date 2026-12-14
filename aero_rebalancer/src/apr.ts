@@ -120,8 +120,8 @@ export class AprReader {
     const pool = new Contract(poolAddress, APR_POOL_ABI, this.provider);
     const [liquidity, stakedLiquidity, unstakedFee] = await Promise.all([
       pool.liquidity() as Promise<bigint>,
-      (pool.stakedLiquidity() as Promise<bigint>).catch(() => 0n),
-      (pool.unstakedFee() as Promise<bigint>).catch(() => 0n),
+      (pool.stakedLiquidity() as Promise<bigint>).catch(zeroIfMissing),
+      (pool.unstakedFee() as Promise<bigint>).catch(zeroIfMissing),
     ]);
     const rates: PoolRates = {
       liquidity: Number(liquidity),
@@ -155,8 +155,9 @@ export class AprReader {
         if (Number(then!.blockTimestamp) === 0 || seconds < 600) continue;
         const delta = now!.cumulativeEffective - then!.cumulativeEffective;
         return { perSecond: delta > 0n ? Number(delta) / seconds : 0, window: seconds };
-      } catch {
-        // try a shorter window
+      } catch (error) {
+        // the tape refused this window: try a shorter one; a network error keeps the last APR (caller)
+        if (!isDefinite(error)) throw error;
       }
     }
     return undefined;
@@ -180,8 +181,9 @@ export class AprReader {
         const fee0 = now!.cumulativeFee0 - then!.cumulativeFee0;
         const fee1 = now!.cumulativeFee1 - then!.cumulativeFee1;
         return { fee0: Number(fee0 > 0n ? fee0 : 0n) / seconds, fee1: Number(fee1 > 0n ? fee1 : 0n) / seconds, window: seconds };
-      } catch {
-        // pool younger than the window: try a shorter one
+      } catch (error) {
+        // pool younger than the window: try a shorter one; a network error keeps the last APR (caller)
+        if (!isDefinite(error)) throw error;
       }
     }
     return undefined;
@@ -191,7 +193,8 @@ export class AprReader {
     let factory: string;
     try {
       factory = getAddress(await new Contract(gaugeAddress, APR_GAUGE_ABI, this.provider).gaugeFactory());
-    } catch {
+    } catch (error) {
+      if (!isDefinite(error)) throw error;
       return null;
     }
     if (!this.gaugeTapes.has(factory)) {
@@ -201,7 +204,7 @@ export class AprReader {
         if (address !== ZeroAddress) tape = new Contract(address, GAUGE_TAPE_ABI, this.provider);
       } catch (error) {
         // only a factory without tape is remembered; a network hiccup is asked again next time
-        if (!isDefinite(error)) return null;
+        if (!isDefinite(error)) throw error;
       }
       this.gaugeTapes.set(factory, tape);
     }
@@ -215,12 +218,21 @@ export class AprReader {
         const address = getAddress(await new Contract(this.clFactory, TAPE_OWNER_ABI, this.provider).clPoolTape());
         if (address !== ZeroAddress) tape = new Contract(address, POOL_TAPE_ABI, this.provider);
       } catch (error) {
-        if (!isDefinite(error)) return null;
+        if (!isDefinite(error)) throw error;
       }
       this.poolTape = tape;
     }
     return this.poolTape;
   }
+}
+
+/**
+ * A pool without the function counts as 0. A network error is passed on: with 0 staked liquidity in its place, the
+ * whole emission of the gauge would look like it went to this one position (an APR far too high).
+ */
+function zeroIfMissing(error: unknown): bigint {
+  if (isDefinite(error)) return 0n;
+  throw error;
 }
 
 /**

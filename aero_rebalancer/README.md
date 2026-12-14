@@ -42,7 +42,11 @@ Dabei gilt:
 - Jede Transaktion wird vor dem Senden vermerkt. Stürzt der Bot ab, wird die App beendet oder fällt der
   Strom aus, macht er beim nächsten Start **an derselben Stelle weiter**, ohne etwas doppelt auszuführen.
 - Hängt eine Transaktion länger als 15 Minuten, bricht er sie mit einer Ersatz-Transaktion ab.
-- Wurde die Position zwischendurch von Hand aufgelöst, bricht er ab und rührt nichts an.
+- Wurde die Position zwischendurch von Hand aufgelöst, bricht er ab und rührt nichts an. Dasselbe gilt,
+  wenn sie mitten in einem Rebalance oder Compound das Wallet verlässt (an eine andere Adresse geschickt,
+  auf aero.xyz gestaked oder geschlossen): Er zahlt nie in eine Position ein, die nicht mehr deinem Wallet
+  gehört. Nur wenn die alte Position schon geleert war und erst danach geschlossen wurde, legt er die neue
+  trotzdem fertig an.
 - Schutz vor Preissprüngen (Slippage), Tageslimit für Rebalances und Gaspreis-Grenze sind eingebaut.
 - Auf Wunsch meldet er jeden wichtigen Schritt per Telegram, die App zusätzlich als Benachrichtigung.
 
@@ -290,6 +294,10 @@ pm2 startup          # zeigt einen Befehl an, den du einmal ausführst
 pm2 logs aero-bot    # Log ansehen
 ```
 
+Ist die RPC beim Start noch nicht erreichbar (etwa direkt nach einem Neustart des Servers), versucht der
+Bot es im Prüfintervall weiter, statt sich zu beenden. Nur bei einer falschen Einstellung hört er auf (mit
+Exit-Code 1).
+
 Auf einem Windows-PC: Fenster mit `npm start` offen lassen und den Energiesparmodus abschalten.
 
 Es darf **immer nur ein Bot pro Position** laufen, auch nicht Rechner und App gleichzeitig. Auf demselben
@@ -399,7 +407,11 @@ lokale Chain mit Pool, Gauge, Gauge-Tape, Position-Manager, Router und Quoter un
   (eine nachhinkende Node könnte sie sonst fälschlich als verloren melden) und sendet den Schritt dann neu;
 - `npm run status` zeigt den Plan, ohne etwas zu senden;
 - Auto-Compound einer ungestakten Position: Gebühren einsammeln, tauschen, in dieselbe Position einzahlen;
-- die Position wird mitten im Rebalance von Hand aufgelöst, der Bot bricht ab, ohne etwas anzufassen.
+- die Position wird mitten im Rebalance von Hand aufgelöst, der Bot bricht ab, ohne etwas anzufassen;
+- die Position wird mitten im Compound an eine andere Wallet geschickt bzw. auf der Website geschlossen: der
+  Bot bricht ab und zahlt nichts in die fremde Position ein, die eingesammelten Gebühren bleiben als Rest;
+- die alte Position wird nach dem Abziehen geschlossen, während der Bot „abgestürzt“ ist: nach dem Neustart
+  legt er die neue Position trotzdem fertig an.
 
 Geprüft wird jeweils auch, dass fremdes Guthaben im Wallet unangetastet bleibt und die Reste stimmen.
 

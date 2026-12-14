@@ -197,12 +197,18 @@ function notifier(prefix: string, lines: string[]): Notifier {
   return { log: (m) => push('', m), warn: (m) => push(' WARNUNG', m), notify: async (m) => push(' MELDUNG', m) };
 }
 
-/** Provider that can refuse to broadcast: simulates a crash between signing and sending. */
+/** Provider that can refuse to broadcast (a crash between signing and sending) or let the user act right after. */
 class CrashProvider extends JsonRpcProvider {
   blockBroadcast = false;
+  /** Runs once, right after the next transaction reached the chain: something the user does by hand meanwhile. */
+  afterBroadcast?: () => Promise<void>;
   override async broadcastTransaction(signedTx: string) {
     if (this.blockBroadcast) throw new Error('simulierter Absturz vor dem Senden');
-    return super.broadcastTransaction(signedTx);
+    const response = await super.broadcastTransaction(signedTx);
+    const hook = this.afterBroadcast;
+    this.afterBroadcast = undefined;
+    await hook?.();
+    return response;
   }
 }
 
@@ -227,11 +233,12 @@ async function inProcessBot(
   key: string,
   extraEnv: Record<string, string>,
   lines: string[],
-  options: { store?: StateStore; blockBroadcast?: boolean } = {},
+  options: { store?: StateStore; blockBroadcast?: boolean; afterBroadcast?: () => Promise<void> } = {},
 ): Promise<Rebalancer> {
   const cfg = readConfig(env({ PRIVATE_KEY: key, ...extraEnv }));
   const p = new CrashProvider(RPC, undefined, { staticNetwork: true, pollingInterval: 100, cacheTimeout: -1 });
   p.blockBroadcast = options.blockBroadcast ?? false;
+  p.afterBroadcast = options.afterBroadcast;
   const wallet = new Wallet(key, p);
   const out = notifier(prefix, lines);
   const store = options.store ?? new StateStore(fileDocument(cfg.stateFile));
@@ -521,6 +528,127 @@ console.log('\n=== E: Position wird während des Rebalance von Hand aufgelöst =
   assert.deepEqual(await balances(botB.address), wallet, 'Bot darf die Tokens nicht anfassen');
   assert.ok(lines.some((line) => line.includes('von Hand aufgelöst')));
   ok('E: von Hand geleerte Position erkannt, Rebalance abgebrochen, Wallet nicht angefasst');
+}
+
+// ================================================================== G, H, I: position leaves the wallet midway
+console.log('\n=== G/H/I: Position verlässt mitten im Vorgang das Wallet ===');
+const botC = new TestWallet(KEYS[5]!, provider);
+await (await d.weth.mint(botC.address, weth('10'))).wait();
+await (await d.usdc.mint(botC.address, usdc('50000'))).wait();
+const centerC = Math.floor((await tick()) / 100) * 100;
+const positionG = await mintPosition(botC, centerC - 1000, centerC + 1000, amounts('1', '3000'));
+const positionH = await mintPosition(botC, centerC - 1000, centerC + 1000, amounts('1', '3000'));
+const positionI = await mintPosition(botC, centerC - 1000, centerC + 1000, amounts('1', '3000'));
+// trading fees for G and H
+for (let i = 0; i < 2; i++) {
+  await moveTo(centerC + 400);
+  await moveTo(centerC - 400);
+}
+await moveTo(centerC + 50);
+
+/** Empties a position completely and closes it (burn), as one can do on the website. */
+async function closeByHand(id: bigint): Promise<void> {
+  const npm = d.npm.connect(botC) as Contract;
+  const calls: string[] = [];
+  const liquidity = (await positionOf(id)).liquidity;
+  if (liquidity > 0n) {
+    calls.push(
+      npm.interface.encodeFunctionData('decreaseLiquidity', [
+        { tokenId: id, liquidity, amount0Min: 0n, amount1Min: 0n, deadline: 2n ** 40n },
+      ]),
+    );
+  }
+  calls.push(
+    npm.interface.encodeFunctionData('collect', [
+      { tokenId: id, recipient: botC.address, amount0Max: 2n ** 128n - 1n, amount1Max: 2n ** 128n - 1n },
+    ]),
+  );
+  calls.push(npm.interface.encodeFunctionData('burn', [id]));
+  await (await npm.multicall(calls)).wait();
+}
+
+{
+  // G: sent to another wallet right after the bot collected the fees
+  const stateG = join(WORK, 'g.json');
+  const lines: string[] = [];
+  const liquidity = (await positionOf(positionG)).liquidity;
+  const foreign = await balances(botC.address);
+  const bot = await inProcessBot('G', KEYS[5]!, { ZUSTAND_DATEI: stateG, POSITION_ID: positionG.toString() }, lines, {
+    afterBroadcast: async () => {
+      assert.equal(readState(stateG).rebalance?.pendingTx?.kind, 'collect');
+      await (await (d.npm.connect(botC) as Contract).transferFrom(botC.address, trader.address, positionG)).wait();
+    },
+  });
+  bot.requestCompound();
+  await bot.tick();
+  const state = readState(stateG);
+  assert.equal(state.rebalance, undefined, 'Compound muss abgebrochen sein');
+  assert.ok(lines.some((line) => line.includes(`sie gehört jetzt ${trader.address}`)));
+  assert.equal((await positionOf(positionG)).liquidity, liquidity, 'nichts in die fremde Position eingezahlt');
+  const after = await balances(botC.address);
+  assert.equal(after[0] - foreign[0], BigInt(state.leftover0), 'eingesammelte Gebühren bleiben als Rest (token0)');
+  assert.equal(after[1] - foreign[1], BigInt(state.leftover1), 'eingesammelte Gebühren bleiben als Rest (token1)');
+  assert.ok(BigInt(state.leftover0) + BigInt(state.leftover1) > 0n);
+  await bot.tick();
+  assert.ok(lines.some((line) => line.includes('gehört nicht mehr zur Wallet')));
+  assert.equal(readState(stateG).rebalance, undefined);
+  // the other wallet stakes it: in the gauge, but not for this wallet; even a manual rebalance must not start
+  await (await (d.npm.connect(trader) as Contract).approve(gaugeAddress, positionG)).wait();
+  await (await (gauge.connect(trader) as Contract).deposit(positionG)).wait();
+  assert.ok(await gauge.stakedContains(trader.address, positionG));
+  const before = lines.length;
+  bot.requestRebalance();
+  await bot.tick();
+  assert.equal(readState(stateG).rebalance, undefined, 'kein Rebalance für eine fremd gestakte Position');
+  assert.ok(!lines.slice(before).some((line) => line.includes('Starte')));
+  ok('G: Position mitten im Compound weggeschickt: abgebrochen, nichts in die fremde Position eingezahlt');
+  ok('G: danach (auch für die andere Wallet gestaked) fasst der Bot sie nicht mehr an');
+}
+
+{
+  // H: emptied and closed on the website right after the bot collected the fees
+  const stateH = join(WORK, 'h.json');
+  const lines: string[] = [];
+  const bot = await inProcessBot('H', KEYS[5]!, { ZUSTAND_DATEI: stateH, POSITION_ID: positionH.toString() }, lines, {
+    afterBroadcast: async () => {
+      assert.equal(readState(stateH).rebalance?.pendingTx?.kind, 'collect');
+      await closeByHand(positionH);
+    },
+  });
+  bot.requestCompound();
+  await bot.tick();
+  assert.equal(readState(stateH).rebalance, undefined, 'Compound muss abgebrochen sein');
+  assert.ok(lines.some((line) => line.includes(`Position #${positionH} gibt es nicht mehr`)));
+  await assert.rejects(bot.tick(), /gibt es im Aero-Position-Manager auf Base nicht \(mehr\)/);
+  ok('H: Position mitten im Compound auf der Website aufgelöst: abgebrochen, danach klare Meldung');
+}
+
+{
+  // I: the rebalance withdrew the old position, the process died, then the empty position was closed by hand
+  const stateI = join(WORK, 'i.json');
+  const lines: string[] = [];
+  const extra = { ZUSTAND_DATEI: stateI, POSITION_ID: positionI.toString() };
+  await moveTo(centerC + 1000 + 300);
+  const run1 = await inProcessBot('I1', KEYS[5]!, extra, lines, {
+    store: new FreezingStore(stateI, (s) => s.rebalance?.pendingTx?.kind === 'withdraw'),
+  });
+  await run1.tick();
+  assert.equal(readState(stateI).rebalance?.pendingTx?.kind, 'withdraw');
+  assert.equal((await positionOf(positionI)).liquidity, 0n, 'Abzug ist durch');
+  await closeByHand(positionI);
+  const run2 = await inProcessBot('I2', KEYS[5]!, extra, lines);
+  await run2.tick();
+  const state = readState(stateI);
+  assert.equal(state.rebalance, undefined, 'Rebalance muss fertig sein');
+  assert.equal(state.history.length, 1);
+  const newId = BigInt(state.tokenId!);
+  assert.notEqual(newId, positionI);
+  assert.equal(getAddress(await d.npm.ownerOf(newId)), botC.address);
+  const p = await positionOf(newId);
+  const now = await tick();
+  assert.ok(p.liquidity > 0n && p.tickLower <= now && now < p.tickUpper, 'neue Position im Bereich');
+  assert.ok(lines.some((line) => line.includes(`Position #${positionI} gibt es nicht mehr`)));
+  ok(`I: alte Position nach dem Abziehen von Hand geschlossen: Rebalance läuft trotzdem fertig (#${positionI} -> #${newId})`);
 }
 
 console.log(`\nAlle Szenarien bestanden:\n${results.join('\n')}`);

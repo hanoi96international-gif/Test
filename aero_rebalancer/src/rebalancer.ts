@@ -263,7 +263,12 @@ interface PositionData {
   gauge: string;
   owner: string;
   staked: boolean;
+  /** In this wallet, or staked in the gauge for this wallet (not for another one it was sent to). */
+  mine: boolean;
 }
+
+/** The position manager does not know the position (any more): never minted here, or burned on aero.xyz. */
+class PositionGoneError extends ConfigError {}
 
 interface SwapDecision {
   zeroForOne: boolean;
@@ -361,7 +366,12 @@ export class Rebalancer {
       this.state.tokenId = found.toString();
       this.out.log(`Position #${found} automatisch gefunden.`);
     }
-    const position = await this.readPosition(BigInt(this.state.tokenId));
+    let position: PositionData;
+    try {
+      position = await this.readPosition(BigInt(this.state.tokenId));
+    } catch (error) {
+      position = this.withoutOldPosition(error);
+    }
     if (!this.state.rebalance) await this.assertOwnership(position);
     if (this.state.pool && this.state.pool !== position.pool) {
       this.state.leftover0 = '0';
@@ -439,6 +449,16 @@ export class Rebalancer {
 
     const { position, meta, pool } = await this.observe();
     const manual = this.manualRequested;
+    if (!position.mine) {
+      // sent to another wallet (and maybe staked there): nothing here is the bot's to move any more
+      this.manualRequested = false;
+      this.compoundRequested = false;
+      this.throttledLog(
+        `Position #${position.tokenId} gehört nicht mehr zur Wallet ${this.account}. ${this.hints.otherPosition}`,
+        'not-in-wallet',
+      );
+      return;
+    }
     if (position.liquidity === 0n) {
       this.manualRequested = false;
       this.compoundRequested = false;
@@ -562,7 +582,12 @@ export class Rebalancer {
   /** Reads position and price for the status only, acts on nothing (positions switched off in the app). */
   async refresh(): Promise<void> {
     if (!this.state.tokenId) return;
-    await this.observe();
+    try {
+      await this.observe();
+    } catch (error) {
+      // the old position of an open rebalance may be gone already (see withoutOldPosition): the rebalance goes on
+      if (!(error instanceof PositionGoneError) || !this.state.rebalance) throw error;
+    }
   }
 
   /** Rebalance at the next check even if the position is in range. In test mode it shows the plan instead. */
@@ -738,8 +763,8 @@ export class Rebalancer {
     const manual = this.compoundRequested;
     const view = this.view!;
     const what = position.staked
-      ? `${formatNumber(view.rewards ?? 0)} ${view.rewardSymbol ?? 'AERO'}-Rewards`
-      : `Gebühren ${formatNumber(view.fees0)} ${meta.token0.symbol} und ${formatNumber(view.fees1)} ${meta.token1.symbol}`;
+      ? `${formatTokens(view.rewards ?? 0)} ${view.rewardSymbol ?? 'AERO'}-Rewards`
+      : `Gebühren ${formatTokens(view.fees0)} ${meta.token0.symbol} und ${formatTokens(view.fees1)} ${meta.token1.symbol}`;
     if (this.cfg.testMode) {
       this.compoundRequested = false;
       if (this.compoundPreviewShown && !manual) return;
@@ -843,7 +868,15 @@ export class Rebalancer {
 
   private async stepUnstake(rb: RebalanceState): Promise<void> {
     const tokenId = BigInt(rb.oldTokenId);
-    if (getAddress(await this.npm.ownerOf(tokenId)) !== rb.gauge) {
+    const holder = await this.holderOf(tokenId);
+    if (holder === rb.gauge && !(await this.stakedForMe(rb.gauge, tokenId))) {
+      // unstaked by hand, sent away and staked there: the gauge would refuse to give it to this wallet
+      await this.abortIfGone(rb, tokenId, holder, true);
+      return;
+    }
+    if (holder !== rb.gauge) {
+      // unstaked by hand: carry on with the next step, unless the position left the wallet too
+      if (await this.abortIfGone(rb, tokenId, holder)) return;
       rb.step = rb.kind === 'compound' ? (rb.rewardAmount ? 'swapReward' : 'swap') : 'withdraw';
       this.save();
       return;
@@ -857,6 +890,7 @@ export class Rebalancer {
 
   private async stepWithdraw(rb: RebalanceState): Promise<void> {
     const tokenId = BigInt(rb.oldTokenId);
+    if (await this.abortIfGone(rb, tokenId, await this.holderOf(tokenId))) return;
     const position = await this.npm.positions(tokenId);
     const liquidity: bigint = position.liquidity;
     if (liquidity === 0n && position.tokensOwed0 === 0n && position.tokensOwed1 === 0n) {
@@ -902,6 +936,7 @@ export class Rebalancer {
   }
 
   private async stepCollect(rb: RebalanceState): Promise<void> {
+    if (await this.abortIfGone(rb, BigInt(rb.oldTokenId), await this.holderOf(BigInt(rb.oldTokenId)))) return;
     const receipt = await this.send(rb, 'collect', 'Gebühren einsammeln', {
       to: this.cfg.positionManager,
       data: npmIface.encodeFunctionData('collect', [
@@ -955,8 +990,14 @@ export class Rebalancer {
     if (rb.kind === 'compound') {
       range = { tickLower: rb.tickLower!, tickUpper: rb.tickUpper! };
     } else {
-      const old = await this.npm.positions(BigInt(rb.oldTokenId));
-      range = this.targetRange(pool.tick, meta, Number(old.tickLower), Number(old.tickUpper));
+      // the old position only counts without a start or manual range; this rebalance emptied it, and it may even
+      // be gone by now (burned by hand on aero.xyz)
+      let old = { tickLower: 0, tickUpper: 0 };
+      if (!this.cfg.range && this.state.start?.percent === undefined) {
+        const position = await this.npm.positions(BigInt(rb.oldTokenId));
+        old = { tickLower: Number(position.tickLower), tickUpper: Number(position.tickUpper) };
+      }
+      range = this.targetRange(pool.tick, meta, old.tickLower, old.tickUpper);
       rb.tickLower = range.tickLower;
       rb.tickUpper = range.tickUpper;
       this.save();
@@ -1074,10 +1115,13 @@ export class Rebalancer {
   /** Compound: pays the budget into the existing position. */
   private async stepIncrease(rb: RebalanceState): Promise<void> {
     const meta = await this.poolMeta(rb.pool);
+    const tokenId = BigInt(rb.oldTokenId);
+    // increaseLiquidity of the position manager does not check the owner: never pay into a position that
+    // left the wallet meanwhile
+    if (await this.abortIfGone(rb, tokenId, await this.holderOf(tokenId))) return;
     const [balance0, balance1] = await this.balances(meta);
     const amount0 = min(BigInt(rb.budget0), balance0);
     const amount1 = min(BigInt(rb.budget1), balance1);
-    const tokenId = BigInt(rb.oldTokenId);
     const params = {
       tokenId,
       amount0Desired: amount0,
@@ -1302,6 +1346,84 @@ export class Rebalancer {
       `✅ Rebalance fertig. Neue Position #${newTokenId}${staked ? ' (gestaked)' : ''}: ` +
         `${this.describeTicks(meta, rb.tickLower!, rb.tickUpper!)}. Rest im Wallet für den nächsten Rebalance: ${rest}.`,
     );
+  }
+
+  /**
+   * The position in the state does not exist any more: burned on aero.xyz after it was emptied. An open rebalance
+   * that already withdrew it (or sent the withdrawal) needs only the new position, so it goes on with an empty
+   * stand-in for the old one. Any other open operation ends here, its tokens stay in the wallet; the error stands.
+   */
+  private withoutOldPosition(error: unknown): PositionData {
+    const rb = this.state.rebalance;
+    if (!(error instanceof PositionGoneError) || !rb) throw error;
+    const withdrawn = rb.step !== 'unstake' && (rb.step !== 'withdraw' || rb.pendingTx?.kind === 'withdraw');
+    if (rb.kind !== 'compound' && withdrawn) {
+      this.out.log(`Position #${rb.oldTokenId} gibt es nicht mehr (auf aero.xyz aufgelöst). Der Rebalance braucht sie nicht mehr.`);
+      return {
+        tokenId: BigInt(rb.oldTokenId),
+        tickLower: rb.tickLower ?? this.state.start?.tickLower ?? 0,
+        tickUpper: rb.tickUpper ?? this.state.start?.tickUpper ?? 0,
+        liquidity: 0n,
+        tokensOwed0: 0n,
+        tokensOwed1: 0n,
+        pool: rb.pool,
+        gauge: rb.gauge,
+        owner: ZeroAddress,
+        staked: false,
+        mine: false,
+      };
+    }
+    this.state.leftover0 = (BigInt(this.state.leftover0) + BigInt(rb.budget0)).toString();
+    this.state.leftover1 = (BigInt(this.state.leftover1) + BigInt(rb.budget1)).toString();
+    this.state.rebalance = undefined;
+    this.state.outOfRangeSince = undefined;
+    this.save();
+    throw new PositionGoneError(
+      `${error.message} Der offene ${this.operationName(rb)} ist abgebrochen, seine Tokens liegen in deinem Wallet.`,
+    );
+  }
+
+  /** Who holds the position now; undefined if it no longer exists (emptied and burned by hand on aero.xyz). */
+  private async holderOf(tokenId: bigint): Promise<string | undefined> {
+    try {
+      return getAddress(await this.npm.ownerOf(tokenId));
+    } catch (error) {
+      if (isError(error, 'CALL_EXCEPTION') && isInvalidTokenRevert(error.reason)) return undefined;
+      throw error;
+    }
+  }
+
+  /**
+   * Ends the operation if the position left the wallet meanwhile: sent away, staked by hand on aero.xyz, or
+   * emptied and burned there. The position manager would refuse to withdraw or collect (again and again), and
+   * increaseLiquidity does not check the owner at all. Tokens the operation holds stay in the wallet as leftovers.
+   */
+  private async abortIfGone(
+    rb: RebalanceState,
+    tokenId: bigint,
+    holder: string | undefined,
+    stakedElsewhere = false,
+  ): Promise<boolean> {
+    if (holder === this.account) return false;
+    this.state.leftover0 = (BigInt(this.state.leftover0) + BigInt(rb.budget0)).toString();
+    this.state.leftover1 = (BigInt(this.state.leftover1) + BigInt(rb.budget1)).toString();
+    this.state.rebalance = undefined;
+    this.state.outOfRangeSince = undefined;
+    this.save();
+    const ownGauge = holder === rb.gauge && !stakedElsewhere;
+    const where =
+      holder === undefined
+        ? `Position #${tokenId} gibt es nicht mehr (auf aero.xyz aufgelöst).`
+        : stakedElsewhere
+          ? `Position #${tokenId} ist für eine andere Wallet gestaked.`
+          : ownGauge
+            ? `Position #${tokenId} wurde inzwischen von Hand gestaked.`
+            : `Position #${tokenId} ist nicht mehr im Wallet, sie gehört jetzt ${holder}.`;
+    await this.out.notify(
+      `${where} Ich breche den ${this.operationName(rb)} ab, die Tokens bleiben im Wallet.` +
+        (ownGauge ? '' : ` ${this.hints.otherPosition}`),
+    );
+    return true;
   }
 
   private async handleFailure(rb: RebalanceState, error: unknown): Promise<void> {
@@ -1954,14 +2076,16 @@ export class Rebalancer {
       // Only the position manager's own answer means "no such position" (revert "ID" = invalid token ID). A call
       // that failed without that reason (rate limit, timeout, node out of sync) is an ordinary error: retried.
       if (!isError(error, 'CALL_EXCEPTION') || !isInvalidTokenRevert(error.reason)) throw error;
-      throw new ConfigError(
-        `Position #${tokenId} gibt es im Aero-Position-Manager auf ${this.chain.chainName} nicht. ` +
-          'Alte Aerodrome-/Velodrome-Positionen musst du zuerst auf aero.xyz migrieren.',
+      throw new PositionGoneError(
+        `Position #${tokenId} gibt es im Aero-Position-Manager auf ${this.chain.chainName} nicht (mehr): falsche ` +
+          'Nummer, auf aero.xyz aufgelöst, oder eine alte Aerodrome-/Velodrome-Position, die du zuerst auf aero.xyz ' +
+          'migrieren musst.',
       );
     }
     const pool = getAddress(await this.factory!.getPool(position.token0, position.token1, position.tickSpacing));
     const gauge = getAddress(await new Contract(pool, POOL_ABI, this.chain.provider).gauge());
     const owner = getAddress(await this.npm.ownerOf(tokenId));
+    const staked = gauge !== ZeroAddress && owner === gauge;
     return {
       tokenId,
       tickLower: Number(position.tickLower),
@@ -1972,17 +2096,17 @@ export class Rebalancer {
       pool,
       gauge,
       owner,
-      staked: gauge !== ZeroAddress && owner === gauge,
+      staked,
+      mine: owner === this.account || (staked && (await this.stakedForMe(gauge, tokenId))),
     };
   }
 
+  private async stakedForMe(gauge: string, tokenId: bigint): Promise<boolean> {
+    return new Contract(gauge, GAUGE_ABI, this.chain.provider).stakedContains(this.account, tokenId);
+  }
+
   private async assertOwnership(position: PositionData): Promise<void> {
-    if (position.owner === this.account) return;
-    if (position.staked) {
-      const gauge = new Contract(position.gauge, GAUGE_ABI, this.chain.provider);
-      if (await gauge.stakedContains(this.account, position.tokenId)) return;
-    }
-    throw new ConfigError(`Position #${position.tokenId} gehört nicht zur Wallet ${this.account}.`);
+    if (!position.mine) throw new ConfigError(`Position #${position.tokenId} gehört nicht zur Wallet ${this.account}.`);
   }
 
   private async readPool(address: string): Promise<PoolView> {
@@ -2140,7 +2264,11 @@ function formatUsd(value: number): string {
 }
 
 function formatAmount(amount: bigint, decimals: number): string {
-  const value = Number(formatUnits(amount, decimals));
+  return formatTokens(Number(formatUnits(amount, decimals)));
+}
+
+/** A token amount in whole tokens: 6 significant digits, so 0.00075 WETH does not show as 0. */
+function formatTokens(value: number): string {
   if (value !== 0 && Math.abs(value) < 0.000001) return 'unter 0,000001';
   return value.toLocaleString('de-DE', { maximumSignificantDigits: 6 });
 }
@@ -2153,7 +2281,10 @@ function max0(value: bigint): bigint {
   return value > 0n ? value : 0n;
 }
 
-/** Revert reason of the position manager for a token ID it does not know ("ID"; Uniswap-style "Invalid token ID"). */
+/**
+ * Revert reason of the position manager for a token ID it does not know: "ID" from positions() (Uniswap-style
+ * "Invalid token ID"), "ERC721: owner query for nonexistent token" from ownerOf().
+ */
 export function isInvalidTokenRevert(reason: string | null | undefined): boolean {
-  return reason === 'ID' || /invalid token/i.test(reason ?? '');
+  return reason === 'ID' || /invalid token|nonexistent token/i.test(reason ?? '');
 }
