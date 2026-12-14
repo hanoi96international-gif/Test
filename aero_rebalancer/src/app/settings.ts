@@ -186,7 +186,7 @@ function isLocalHost(hostname: string): boolean {
 
 /** Applies the changes the app sent for one position. Unknown or broken values are refused. */
 export function applySlotPatch(slot: SlotSettings, patch: Record<string, unknown>): void {
-  const next = structuredClone(slot);
+  const next = copy(slot);
   for (const [key, value] of Object.entries(patch)) {
     switch (key) {
       case 'mode':
@@ -234,7 +234,7 @@ function parseRange(value: unknown): RangeSetting {
 }
 
 export function applyGlobalPatch(settings: AppSettings, patch: Record<string, unknown>): void {
-  const next = structuredClone(settings);
+  const next = copy(settings);
   for (const [key, value] of Object.entries(patch)) {
     switch (key) {
       case 'rpcUrl':
@@ -279,6 +279,11 @@ export function applyGlobalPatch(settings: AppSettings, patch: Record<string, un
     }
   }
   Object.assign(settings, next);
+}
+
+/** Deep copy of plain settings data (structuredClone needs a newer WebView than the app supports). */
+function copy<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
 }
 
 function numberIn(value: unknown, min: number, max: number, message: string): number {

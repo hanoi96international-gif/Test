@@ -26,10 +26,11 @@ import {
   RevertedError,
   describeError,
   incomingTransfers,
+  isNoAnswer,
   mintedTokenId,
   netTokenFlow,
 } from './chain.ts';
-import { type Apr, AprReader, type Prices, REWARD_TOKENS, aprOf, liquidityUnitValue } from './apr.ts';
+import { type Apr, AprReader, type Prices, REWARD_TOKENS, aprOf, isDefinite, liquidityUnitValue } from './apr.ts';
 import { type Config, ConfigError } from './config.ts';
 import {
   amountsForLiquidity,
@@ -59,6 +60,8 @@ const erc20Iface = new Interface(ERC20_ABI);
 const MAX_UINT128 = (1n << 128n) - 1n;
 const DEADLINE_SECONDS = 600;
 const MAX_FAILURES = 5;
+/** After so many tries in a row without an answer from the network the user hears that an operation hangs. */
+const NO_ANSWER_NOTIFY = 15;
 const MAX_REPLANS = 3;
 /** Pause after the price left the planned range several times in a row (avoids swapping back and forth). */
 const REPLAN_PAUSE_MS = 15 * 60_000;
@@ -289,6 +292,8 @@ export class Rebalancer {
   private readonly tokens = new Map<string, TokenInfo>();
   private readonly pools = new Map<string, PoolMeta>();
   private failures = 0;
+  /** Tries in a row that failed for lack of an answer from the network (they never stop the bot). */
+  private noAnswer = 0;
   private paused?: string;
   private previewShown = false;
   private compoundPreviewShown = false;
@@ -571,6 +576,7 @@ export class Rebalancer {
       manual: manual || undefined,
     };
     this.failures = 0;
+    this.noAnswer = 0;
     this.save();
     await this.out.notify(
       `🔄 Starte ${manual ? 'manuellen ' : ''}Rebalance von Position #${position.tokenId} ` +
@@ -720,7 +726,7 @@ export class Rebalancer {
     }
     if (!manual) {
       const worth = await this.compoundWorth(position, meta);
-      if (!worth) this.out.log('Compound: Dollarwert der Erträge unbekannt (kein Preis), ich compounde trotzdem nach Plan.');
+      if (!worth) this.out.log('Compound: Dollarwert von Erträgen oder Gas unbekannt, ich compounde trotzdem nach Plan.');
       if (worth && worth.value < 2 * worth.gas) {
         this.throttledLog(
           `Compound lohnt sich noch nicht: Erträge ca. ${formatUsd(worth.value)}, Gas ca. ${formatUsd(worth.gas)}. ` +
@@ -737,7 +743,7 @@ export class Rebalancer {
   private async compoundWorth(position: PositionData, meta: PoolMeta): Promise<{ value: number; gas: number } | undefined> {
     const oracle = this.oracle!;
     const view = this.view!;
-    const weth = oracle.wethAddress;
+    const weth = oracle.gasWethAddress;
     const ethUsd = weth ? await oracle.usd(weth).catch(() => undefined) : undefined;
     if (ethUsd === undefined) return undefined;
     let value: number | undefined;
@@ -800,6 +806,7 @@ export class Rebalancer {
     this.state.leftover0 = '0';
     this.state.leftover1 = '0';
     this.failures = 0;
+    this.noAnswer = 0;
     this.save();
     await this.out.notify(
       `🔁 Compound von Position #${position.tokenId}: ${what} werden wieder eingezahlt ` +
@@ -855,6 +862,7 @@ export class Rebalancer {
             break;
         }
         this.failures = 0;
+        this.noAnswer = 0;
       } catch (error) {
         if (error instanceof PendingError) {
           this.out.log('Transaktion noch nicht bestätigt, ich prüfe beim nächsten Durchlauf weiter.');
@@ -1427,8 +1435,24 @@ export class Rebalancer {
   }
 
   private async handleFailure(rb: RebalanceState, error: unknown): Promise<void> {
-    this.failures++;
     const message = describeError(error);
+    if (isNoAnswer(error)) {
+      // no answer from the network costs nothing and is no reason to stop: the step is simply tried again
+      this.noAnswer++;
+      if (this.noAnswer === NO_ANSWER_NOTIFY) {
+        await this.out.notify(
+          `⚠️ ${this.operationName(rb)} kommt seit ${this.noAnswer} Versuchen nicht weiter, das Netzwerk antwortet nicht ` +
+            `(${message}). Ich versuche es weiter. Die Tokens liegen so lange im Wallet bzw. noch in der Position.`,
+        );
+      } else {
+        this.throttledLog(
+          `Schritt „${STEP_NAMES[rb.step]}“: keine Antwort vom Netzwerk (${message}). Neuer Versuch beim nächsten Durchlauf.`,
+          'no-answer',
+        );
+      }
+      return;
+    }
+    this.failures++;
     if (rb.step === 'stake' && this.failures >= 3) {
       await this.out.notify(
         `Staking der Position klappt nicht (${message}). Sie bleibt ungestaked und verdient Handelsgebühren; ` +
@@ -1555,7 +1579,9 @@ export class Rebalancer {
     if (current > 0n) {
       try {
         await this.chain.provider.estimateGas({ ...approve(amount), from: this.account });
-      } catch {
+      } catch (error) {
+        // no answer from the network is no refusal of the token: asked again later, without an extra transaction
+        if (isNoAnswer(error)) throw error;
         // tokens like USDT only accept a new allowance after it was set to 0
         const reset = await this.send(rb, 'approve', `${token.symbol}-Freigabe zurücksetzen`, approve(0n));
         await this.complete(rb, 'approve', reset);
@@ -1657,6 +1683,8 @@ export class Rebalancer {
       });
       return { amountOut: result.amountOut, sqrtPriceX96After: result.sqrtPriceX96After };
     } catch (error) {
+      // without an answer the step is tried again: "no quote" would skip the pool (AERO left unswapped)
+      if (isNoAnswer(error)) throw error;
       if (!this.quoterWarned) {
         this.quoterWarned = true;
         this.out.warn(`Quoter nicht verfügbar (${describeError(error)}). Ich rechne ohne Preiswirkung des Swaps.`);
@@ -1842,7 +1870,7 @@ export class Rebalancer {
         if (!earningsUnknown) {
           const count = stats.samples.length;
           addSample(stats, totalValue, now);
-          if (stats.samples.length !== count || stats.samples.at(-1)?.t === now) this.save();
+          if (stats.samples.length !== count || stats.samples[stats.samples.length - 1]?.t === now) this.save();
         }
         pnl = profitAndLoss(stats, totalValue, now);
       }
@@ -2026,7 +2054,7 @@ export class Rebalancer {
 
   private async ethInUnit(): Promise<number | undefined> {
     const oracle = this.oracle!;
-    const weth = oracle.wethAddress;
+    const weth = oracle.gasWethAddress;
     if (!weth || !this.state.stats) return undefined;
     if (this.state.stats.unit === 'USD') return oracle.usd(weth).catch(() => undefined);
     const meta = this.state.pool ? this.pools.get(this.state.pool) : undefined;
@@ -2137,8 +2165,10 @@ export class Rebalancer {
     let symbol = `${address.slice(0, 6)}…`;
     try {
       symbol = await token.symbol();
-    } catch {
-      // some tokens return bytes32 instead of a string
+    } catch (error) {
+      // only the token's own answer gets the short address (no symbol, or bytes32 instead of a string): after a
+      // network error the next check asks again, the cache would keep the address for good
+      if (!isDefinite(error)) throw error;
     }
     const info = { address, symbol, decimals: Number(await token.decimals()) };
     this.tokens.set(address, info);
@@ -2170,7 +2200,9 @@ export class Rebalancer {
       const now = BigInt(blockNumber);
       return { blocksLeft: now < endBlock ? endBlock - now : 0n, blocksStaked: now - BigInt(depositBlock), endBlock };
     } catch (error) {
-      if (!quiet) this.out.warn(`Mindest-Stakezeit konnte nicht geprüft werden: ${describeError(error)}`);
+      // a network error is no "no minimum stake time": unstaking now could forfeit the rewards, so try again later
+      if (!quiet && !isDefinite(error)) throw error;
+      if (!quiet) this.throttledLog(`Mindest-Stakezeit konnte nicht geprüft werden: ${describeError(error)}`, 'penalty-unknown');
       return undefined;
     }
   }

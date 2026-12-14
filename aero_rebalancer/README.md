@@ -51,7 +51,11 @@ Dabei gilt:
 - Auf Wunsch meldet er jeden wichtigen Schritt per Telegram, die App zusätzlich als Benachrichtigung.
 
 Der Bot funktioniert auf allen Chains, auf denen Aero läuft (Base, OP Mainnet, Arbitrum, Ethereum, Ink,
-Robinhood Chain, Arc).
+Robinhood Chain, Arc): Die Aero-Verträge haben überall dieselben Adressen. Für Base, OP Mainnet, Arbitrum,
+Ethereum und Ink kennt er zusätzlich den Reward-Token und die Dollar-Stablecoins. Auf Robinhood Chain und Arc
+lernt er den Reward-Token erst beim ersten Entstaken (bis dahin fehlt die AERO-APR), und das Gas zählt dort
+weder im Gewinn/Verlust noch bei der „Lohnt-sich“-Prüfung des Compounds mit (auf Arc wird Gas in USDC
+bezahlt). Compoundet wird dort nach Plan.
 
 ## Wichtig: MetaMask und der private Schlüssel
 
@@ -368,7 +372,8 @@ startet und fertig ist, und wenn etwas schiefgeht.
 | „gehört nicht zur Wallet“ | Der Schlüssel gehört zu einem anderen Konto als die Position. |
 | „Gas gerade zu teuer“ | Der Bot wartet. Ist das dauerhaft so, die Gas-Grenze erhöhen (`MAX_GASPREIS_GWEI` bzw. App-Einstellungen). |
 | „Tageslimit erreicht“ | Der Preis schwankt stark. Abwarten oder eine breitere Range wählen. |
-| „Rebalance angehalten“ | Nach 5 Fehlern in Folge stoppt der Bot. Häufigste Ursachen: kein ETH mehr für Gas, RPC überlastet. Ursache beheben und neu starten bzw. in der App „Fortsetzen“, er macht an derselben Stelle weiter. |
+| „Rebalance angehalten“ | Nach 5 Fehlern in Folge stoppt der Bot (fehlgeschlagene Transaktionen, Ablehnungen der Chain). Häufigste Ursache: kein ETH mehr für Gas. Ursache beheben und neu starten bzw. in der App „Fortsetzen“, er macht an derselben Stelle weiter. |
+| „… kommt seit 15 Versuchen nicht weiter, das Netzwerk antwortet nicht“ | Kein Internet, oder die RPC ist überlastet. Ausfälle des Netzwerks halten den Bot nie an, er versucht es von selbst weiter. Passiert das oft, eine eigene RPC-URL (Alchemy, QuickNode o. ä.) eintragen. |
 | „Der Bot läuft schon“ | Es läuft bereits ein Bot mit derselben Zustandsdatei. |
 | App prüft im Standby nicht | Berechtigungen oben in der App prüfen; bei Xiaomi, Samsung & Co. den Hersteller-Hinweis befolgen. |
 | Update lässt sich nicht installieren | Die neue APK ist mit einem anderen Schlüssel signiert. Alte App deinstallieren (löscht Schlüssel und Einstellungen) und neu einrichten. |

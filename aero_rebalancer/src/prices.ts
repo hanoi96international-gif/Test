@@ -7,7 +7,10 @@ const STABLE_SYMBOLS = new Set(['USDC', 'USDBC', 'USDC.E', 'USDT', 'USDT0', 'DAI
 const WETH_SYMBOLS = new Set(['WETH']);
 const PRICE_TTL_MS = 60_000;
 
-/** Wrapped ETH and dollar stablecoins per chain (the anvil test chain finds its tokens by symbol). */
+/**
+ * Wrapped ETH and dollar stablecoins per chain (the anvil test chain finds its tokens by symbol). All of these
+ * chains pay gas in ETH; elsewhere (Arc pays gas in USDC) gas is not valued with the ETH price.
+ */
 const KNOWN: Record<string, { weth: string; stables: string[] }> = {
   '1': {
     weth: '0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2',
@@ -44,6 +47,7 @@ export class PriceOracle {
   private readonly prices = new Map<string, { usd: number | undefined; at: number }>();
   private readonly stables = new Set<string>();
   private weth?: string;
+  private readonly gasInEth: boolean;
   private spacings?: number[];
 
   constructor(
@@ -52,6 +56,7 @@ export class PriceOracle {
     chainId: bigint,
   ) {
     const known = KNOWN[chainId.toString()];
+    this.gasInEth = known !== undefined;
     if (known) {
       this.weth = getAddress(known.weth);
       for (const address of known.stables) this.stables.add(getAddress(address));
@@ -68,9 +73,9 @@ export class PriceOracle {
     }
   }
 
-  /** Address of wrapped ETH, to value gas. */
-  get wethAddress(): string | undefined {
-    return this.weth;
+  /** Address of wrapped ETH, to value gas; undefined on chains not known to pay gas in ETH. */
+  get gasWethAddress(): string | undefined {
+    return this.gasInEth ? this.weth : undefined;
   }
 
   isStable(address: string): boolean {

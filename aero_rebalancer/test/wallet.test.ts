@@ -36,7 +36,7 @@ test('seed phrase input is forgiving about case, spaces and commas', () => {
 });
 
 test('seed phrase errors name the position of a wrong word but never the word', () => {
-  assert.throws(() => parseSeedPhrase('test test test'), /12 oder 24 Wörter, eingegeben wurden 3/);
+  assert.throws(() => parseSeedPhrase('test test test'), /12, 15, 18, 21 oder 24 Wörter \(MetaMask: 12\), eingegeben wurden 3/);
   const misspelled = PHRASE.replace('junk', 'junkk');
   assert.throws(
     () => parseSeedPhrase(misspelled),

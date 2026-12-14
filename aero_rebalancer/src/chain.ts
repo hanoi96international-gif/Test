@@ -10,6 +10,7 @@ import {
   isError,
   parseUnits,
 } from 'ethers';
+import { isDefinite } from './apr.ts';
 
 export const TRANSFER_TOPIC = id('Transfer(address,address,uint256)');
 
@@ -300,6 +301,30 @@ export function isDefiniteRejection(error: unknown): boolean {
   return /fee|underpriced|gas|intrinsic|invalid|exceeds|nonce|insufficient|tip|chain ?id|signature|sender|too large|oversized|not supported/i.test(
     message,
   );
+}
+
+/** What nodes and gateways say when they have trouble themselves (overloaded, rate limit, not synced). */
+const NODE_TROUBLE =
+  /time ?out|timed out|upstream|gateway|unavailable|temporar|try again|rate|too many|limit exceeded|busy|overload|capacity|internal|header not found|missing trie node|syncing|not synced|connection/i;
+
+/**
+ * The network gave no usable answer: no connection, timeout, HTTP error, rate limit, a broken reply or a node in
+ * trouble. Asking again later can work and costs no gas. A revert, a refused transaction or any other answer of
+ * the node (e.g. "gas required exceeds allowance" for a wallet without ETH) is not such a case.
+ */
+export function isNoAnswer(error: unknown): boolean {
+  if (isError(error, 'NETWORK_ERROR') || isError(error, 'TIMEOUT') || isError(error, 'SERVER_ERROR')) return true;
+  if (isError(error, 'BAD_DATA')) return !isDefinite(error);
+  if (isError(error, 'CALL_EXCEPTION') || isError(error, 'UNKNOWN_ERROR')) {
+    if (isDefinite(error) || isDefiniteRejection(error)) return false;
+    // the node's message: in info.error for calls (CALL_EXCEPTION), in error for other requests (UNKNOWN_ERROR)
+    const e = error as { info?: { error?: { message?: unknown } }; error?: { message?: unknown } };
+    const message = e.info?.error?.message ?? e.error?.message;
+    return typeof message === 'string' && NODE_TROUBLE.test(message);
+  }
+  // connection errors of Node.js on the command line: ECONNREFUSED, ENOTFOUND, ECONNRESET, EAI_AGAIN, ...
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && /^E[A-Z_]+$/.test(code);
 }
 
 function isAlreadyKnown(error: unknown): boolean {

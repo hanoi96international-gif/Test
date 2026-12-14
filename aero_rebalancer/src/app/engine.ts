@@ -58,7 +58,7 @@ export class LogBuffer {
     if (text) {
       try {
         this.entries = (JSON.parse(text) as LogEntry[]).slice(-max);
-        this.nextId = (this.entries.at(-1)?.id ?? 0) + 1;
+        this.nextId = (this.entries[this.entries.length - 1]?.id ?? 0) + 1;
       } catch {
         this.entries = [];
       }

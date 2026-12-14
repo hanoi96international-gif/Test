@@ -33,7 +33,7 @@ export function emptyStats(unit: string, now: number): Stats {
 
 /** Adds a sample at most once an hour; older samples are thinned out to one per day. */
 export function addSample(stats: Stats, value: number, now: number): void {
-  const last = stats.samples.at(-1);
+  const last = stats.samples[stats.samples.length - 1];
   if (last && now - last.t < HOUR) return;
   stats.samples.push({ t: now, v: value, g: stats.gas, p: stats.payout });
   stats.samples = thin(stats.samples, now);

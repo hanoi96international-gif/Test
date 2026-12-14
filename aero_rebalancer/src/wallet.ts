@@ -37,7 +37,7 @@ export function accountFromPrivateKey(input: string): Account {
 export function parseSeedPhrase(input: string): Mnemonic {
   const words = input.trim().toLowerCase().split(/[\s,]+/).filter(Boolean);
   if (!SEED_LENGTHS.includes(words.length)) {
-    throw new WalletInputError(`Eine Seed-Phrase hat 12 oder 24 Wörter, eingegeben wurden ${words.length}.`);
+    throw new WalletInputError(`Eine Seed-Phrase hat 12, 15, 18, 21 oder 24 Wörter (MetaMask: 12), eingegeben wurden ${words.length}.`);
   }
   const wordlist = LangEn.wordlist();
   const unknown = words.findIndex((word) => wordlist.getWordIndex(word) < 0);

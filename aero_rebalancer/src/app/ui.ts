@@ -823,9 +823,15 @@ export class AppUi {
     };
 
     let loading = false;
+    let again = false;
     let closed = false;
     const loadApr = async () => {
-      if (loading || closed) return;
+      if (closed) return;
+      if (loading) {
+        // the input changed during a read: read again with it afterwards
+        again = true;
+        return;
+      }
       loading = true;
       stamp.textContent = 'liest …';
       try {
@@ -837,6 +843,10 @@ export class AppUi {
         stamp.textContent = '';
       } finally {
         loading = false;
+      }
+      if (again) {
+        again = false;
+        void loadApr();
       }
     };
     for (const input of [startRadio, manualRadio]) {
@@ -876,7 +886,7 @@ export class AppUi {
       ),
     );
     const timer = setInterval(() => {
-      if (document.visibilityState !== 'hidden') void loadApr();
+      if (!loading && document.visibilityState !== 'hidden') void loadApr();
     }, DIALOG_APR_MS);
     const start = slot.bot?.position?.start;
     this.openDialog(

@@ -1,6 +1,6 @@
 // Builds the app page: one script (engine + screens) plus the static files, into dist/web and into the
 // assets of the Android app.
-import { cpSync, existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -23,6 +23,12 @@ await build({
   outfile: join(out, 'app.js'),
   logLevel: 'warning',
 });
+// esbuild lowers new syntax to the target, but not new built-in functions: older WebViews do not have these
+const code = readFileSync(join(out, 'app.js'), 'utf8');
+const tooNew = ['structuredClone(', '.at(', '.findLast(', '.findLastIndex(', 'Object.hasOwn(', 'Array.fromAsync('].filter((api) =>
+  code.includes(api),
+);
+if (tooNew.length) throw new Error(`app.js nutzt Funktionen, die ältere WebViews nicht kennen: ${tooNew.join(', ')}`);
 for (const file of ['index.html', 'style.css', 'check.js']) cpSync(join(root, 'web', file), join(out, file));
 
 if (existsSync(join(root, 'android'))) {
