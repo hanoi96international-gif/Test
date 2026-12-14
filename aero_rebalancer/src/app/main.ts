@@ -11,6 +11,8 @@ interface AppApi {
   onAlarm(): void;
   /** The app came to the front again (or a permission changed). */
   onResume(): void;
+  /** Back button: true if the page closed a dialog. */
+  onBack(): boolean;
 }
 
 declare global {
@@ -117,6 +119,7 @@ function run(root: HTMLElement, platform: AppPlatform): void {
       else syncBackground(); // the service should not run: tell it again
     },
     onResume: () => ui.update(true),
+    onBack: () => ui.back(),
   };
   window.addEventListener('error', (event) => {
     log.push('warnung', undefined, `Fehler in der App: ${event.message}`);

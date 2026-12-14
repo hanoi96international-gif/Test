@@ -53,6 +53,7 @@ export class AppUi {
   private readonly main = h('main', { class: 'screen' });
   private readonly toastBox = h('div', { class: 'toasts', role: 'status' });
   private dialog?: HTMLElement;
+  private dialogClosed?: () => void;
   private statusTimer?: ReturnType<typeof setInterval>;
   private aprTimer?: ReturnType<typeof setInterval>;
   private readTimer?: ReturnType<typeof setInterval>;
@@ -1037,10 +1038,6 @@ export class AppUi {
 
   private openDialog(title: string, content: Child[], action: string, onAction: () => boolean, onClose?: () => void): void {
     this.closeDialog(false);
-    const close = () => {
-      onClose?.();
-      if (this.dialog === box) this.closeDialog(true);
-    };
     const box = h(
       'div',
       { class: 'overlay' },
@@ -1052,14 +1049,15 @@ export class AppUi {
         h(
           'div',
           { class: 'actions end' },
-          h('button', { type: 'button', class: 'secondary', onclick: close }, 'Abbrechen'),
+          h('button', { type: 'button', class: 'secondary', onclick: () => this.closeDialog(true) }, 'Abbrechen'),
           h(
             'button',
             {
               type: 'button',
               class: 'primary',
               onclick: () => {
-                if (onAction()) close();
+                // the action may have opened the next dialog already
+                if (onAction() && this.dialog === box) this.closeDialog(true);
               },
             },
             action,
@@ -1068,15 +1066,26 @@ export class AppUi {
       ),
     );
     this.dialog = box;
+    this.dialogClosed = onClose;
     this.root.appendChild(box);
     document.body.classList.add('modal');
   }
 
   private closeDialog(render: boolean): void {
+    const closed = this.dialogClosed;
+    this.dialogClosed = undefined;
+    closed?.();
     this.dialog?.remove();
     this.dialog = undefined;
     document.body.classList.remove('modal');
     if (render) this.render(true);
+  }
+
+  /** Back button of the phone: closes an open dialog. True if there was one. */
+  back(): boolean {
+    if (!this.dialog) return false;
+    this.closeDialog(true);
+    return true;
   }
 
   // ---------------------------------------------------------------- helpers

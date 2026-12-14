@@ -1,0 +1,65 @@
+plugins {
+    id 'com.android.application'
+}
+
+// Signing data for release builds: android/keystore.properties (never in git), see README.
+def signingFile = rootProject.file('keystore.properties')
+def signing = new Properties()
+if (signingFile.exists()) {
+    signingFile.withInputStream { signing.load(it) }
+}
+
+android {
+    namespace 'de.aerobot.rebalancer'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'de.aerobot.rebalancer'
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName '1.0.0'
+    }
+
+    signingConfigs {
+        release {
+            if (signingFile.exists()) {
+                storeFile file(signing.getProperty('storeFile'))
+                storePassword signing.getProperty('storePassword')
+                keyAlias signing.getProperty('keyAlias')
+                keyPassword signing.getProperty('keyPassword')
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingFile.exists() ? signingConfigs.release : null
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+}
+
+// The page (engine and screens) is built from the TypeScript sources: npm run build:web
+def webApp = file('src/main/assets/web/app.js')
+tasks.register('buildWeb', Exec) {
+    description = 'Baut die Web-App (src/app) in die Assets.'
+    workingDir rootProject.projectDir.parentFile
+    commandLine 'node', 'scripts/build-web.mjs'
+    inputs.dir(new File(rootProject.projectDir.parentFile, 'src'))
+    inputs.dir(new File(rootProject.projectDir.parentFile, 'web'))
+    outputs.dir(file('src/main/assets/web'))
+}
+tasks.named('preBuild') {
+    dependsOn 'buildWeb'
+}
