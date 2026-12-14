@@ -113,6 +113,11 @@ export function refineSwap(
   sqrtB: number,
 ): SwapPlan {
   if (!(plan.amountIn > 0) || !(amountOut > 0)) return plan;
+  // The quoted swap pushes the price past the far end of the new range (narrow range, thin pool): it is too big,
+  // and the formula below has no answer there (ratio 0 or ∞). Try half as much; the caller quotes again.
+  if (plan.zeroForOne ? sqrtAfter <= sqrtA : sqrtAfter >= sqrtB) {
+    return { zeroForOne: plan.zeroForOne, amountIn: plan.amountIn / 2 };
+  }
   const rate = amountOut / plan.amountIn; // tokenOut per tokenIn
   const ratio = requiredRatio(sqrtAfter, sqrtA, sqrtB);
   let d: number;
@@ -159,6 +164,6 @@ export function toBigIntFloor(value: number, max: bigint): bigint {
 }
 
 function clamp(value: number, min: number, max: number): number {
-  if (!Number.isFinite(value)) return max;
+  if (Number.isNaN(value)) return min;
   return Math.min(Math.max(value, min), max);
 }

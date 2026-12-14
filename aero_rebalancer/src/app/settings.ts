@@ -1,5 +1,6 @@
 // Settings of the app: network, notifications, limits and one entry per managed position.
 import { AERO_METAQUOTER, AERO_POSITION_MANAGER, AERO_SWAP_ROUTER, type Config, type StakeMode } from '../config.ts';
+import { parseDecimal } from '../numbers.ts';
 import type { KeyValueStorage } from './platform.ts';
 
 const SETTINGS_KEY = 'einstellungen';
@@ -264,7 +265,8 @@ export function applyGlobalPatch(settings: AppSettings, patch: Record<string, un
 }
 
 function numberIn(value: unknown, min: number, max: number, message: string): number {
-  const parsed = typeof value === 'number' ? value : Number(String(value ?? '').trim().replace(',', '.'));
+  // empty is not 0: for several settings 0 means "no limit"
+  const parsed = typeof value === 'number' ? value : parseDecimal(String(value ?? ''));
   if (!Number.isFinite(parsed) || parsed < min || parsed > max) throw new ValidationError(message);
   return parsed;
 }

@@ -1400,7 +1400,7 @@ export class Rebalancer {
 
     let amountIn = toBigIntFloor(plan.amountIn, available);
     let quoted: bigint | undefined;
-    for (let round = 0; round < 4; round++) {
+    for (let round = 0; round < 6; round++) {
       if (isDust(amountIn)) return null;
       const quote = await this.quote(meta.address, plan.zeroForOne ? meta.token0.address : meta.token1.address, amountIn);
       if (!quote) return { zeroForOne: plan.zeroForOne, amountIn };
@@ -1873,7 +1873,9 @@ export class Rebalancer {
     try {
       position = await this.npm.positions(tokenId);
     } catch (error) {
-      if (!isError(error, 'CALL_EXCEPTION')) throw error;
+      // Only the position manager's own answer means "no such position" (revert "ID" = invalid token ID). A call
+      // that failed without that reason (rate limit, timeout, node out of sync) is an ordinary error: retried.
+      if (!isError(error, 'CALL_EXCEPTION') || !isInvalidTokenRevert(error.reason)) throw error;
       throw new ConfigError(
         `Position #${tokenId} gibt es im Aero-Position-Manager auf ${this.chain.chainName} nicht. ` +
           'Alte Aerodrome-/Velodrome-Positionen musst du zuerst auf aero.xyz migrieren.',
@@ -2065,4 +2067,9 @@ function min(a: bigint, b: bigint): bigint {
 
 function max0(value: bigint): bigint {
   return value > 0n ? value : 0n;
+}
+
+/** Revert reason of the position manager for a token ID it does not know ("ID"; Uniswap-style "Invalid token ID"). */
+export function isInvalidTokenRevert(reason: string | null | undefined): boolean {
+  return reason === 'ID' || /invalid token/i.test(reason ?? '');
 }

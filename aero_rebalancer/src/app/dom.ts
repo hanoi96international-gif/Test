@@ -1,5 +1,6 @@
 // Small DOM helpers for the app. Text always goes in as text (never as HTML), so data from the chain cannot
 // inject markup.
+import { parseDecimal } from '../numbers.ts';
 
 export type Child = Node | string | number | null | undefined | false;
 type Handler<E extends Event = Event> = (event: E) => void;
@@ -140,7 +141,12 @@ export function shortAddress(address: string): string {
   return `${address.slice(0, 6)}…${address.slice(-4)}`;
 }
 
-/** Parses a German or English decimal number ("0,5" or "0.5"). */
+/** Parses a German or English decimal number ("0,5", "0.5", "1.000"); NaN if empty or invalid. */
 export function parseNumber(text: string): number {
-  return Number(text.trim().replace(/\s/g, '').replace(',', '.'));
+  return parseDecimal(text);
+}
+
+/** A number for an input field: German decimal comma, no thousands dots (they would be read back wrongly). */
+export function numInput(value: number, digits = 2): string {
+  return value.toLocaleString('de-DE', { maximumFractionDigits: digits, useGrouping: false });
 }

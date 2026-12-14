@@ -1,4 +1,5 @@
 import { getAddress, isAddress } from 'ethers';
+import { parseDecimal } from './numbers.ts';
 
 // Same addresses on every Aero chain (Base, OP Mainnet, Arbitrum, Ethereum, Ink, Robinhood Chain, Arc),
 // see deployment-addresses/cl-*.json in github.com/dromos-labs/metadex-slipstream-public.
@@ -133,7 +134,7 @@ function optionalAddress(value: string | undefined, name: string): string | unde
 function optionalNumber(value: string | undefined, name: string): number | undefined {
   const raw = text(value);
   if (raw === undefined) return undefined;
-  const parsed = Number(raw.replace(',', '.'));
+  const parsed = raw.startsWith('-') ? -parseDecimal(raw.slice(1)) : parseDecimal(raw);
   if (!Number.isFinite(parsed)) throw new ConfigError(`${name} ist keine Zahl: ${raw}`);
   return parsed;
 }

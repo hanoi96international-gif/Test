@@ -275,7 +275,7 @@ export class Engine {
 
   /** True if any position is in the middle of a rebalance or compound (tokens may be in the wallet). */
   rebalanceOpen(): boolean {
-    return [...this.slots.values()].some((slot) => slot.bot?.rebalanceOpen);
+    return [...this.slots.values()].some((slot) => this.slotRebalanceOpen(slot));
   }
 
   stop(): void {
@@ -294,7 +294,7 @@ export class Engine {
 
   private async add(positionId: string): Promise<SlotStatus> {
     for (const slot of this.slots.values()) {
-      if (slot.settings.positionId === positionId || slot.bot?.currentTokenId === positionId) {
+      if (this.slotTokenIds(slot).includes(positionId)) {
         throw new ValidationError(`Position #${positionId} wird schon verwaltet.`);
       }
     }
@@ -351,7 +351,7 @@ export class Engine {
   removePosition(id: string): void {
     const slot = this.slot(id);
     if (slot.busy) throw new ValidationError('Der Bot prüft diese Position gerade. Versuch es in ein paar Sekunden noch mal.');
-    if (slot.bot?.rebalanceOpen) {
+    if (this.slotRebalanceOpen(slot)) {
       throw new ValidationError('Während eines Rebalance oder Compound kann die Position nicht entfernt werden. Lass ihn erst fertig laufen.');
     }
     this.slots.delete(id);
@@ -448,10 +448,7 @@ export class Engine {
     const npm = new Contract(this.opts.contracts.positionManager, POSITION_MANAGER_ABI, provider);
     const factory = new Contract(getAddress(await npm.factory()), FACTORY_ABI, provider);
     const managed = new Set<string>();
-    for (const slot of this.slots.values()) {
-      managed.add(slot.settings.positionId);
-      if (slot.bot?.currentTokenId) managed.add(slot.bot.currentTokenId);
-    }
+    for (const slot of this.slots.values()) for (const tokenId of this.slotTokenIds(slot)) managed.add(tokenId);
     const symbols = new Map<string, string>();
     const symbol = async (address: string) => {
       if (!symbols.has(address)) {
@@ -556,6 +553,29 @@ export class Engine {
   }
 
   // ---------------------------------------------------------------- helpers
+
+  /** The bot state saved for a slot, also when its bot is not loaded (no network, error at start). */
+  private storedState(id: string): { tokenId?: unknown; rebalance?: unknown } | undefined {
+    const text = this.opts.platform.storage.get(stateKey(id));
+    if (!text) return undefined;
+    try {
+      return JSON.parse(text) as { tokenId?: unknown; rebalance?: unknown };
+    } catch {
+      return undefined;
+    }
+  }
+
+  private slotRebalanceOpen(slot: Slot): boolean {
+    return slot.bot ? slot.bot.rebalanceOpen : Boolean(this.storedState(slot.settings.id)?.rebalance);
+  }
+
+  /** Position IDs a slot stands for: the one it was added with and the one it manages now. */
+  private slotTokenIds(slot: Slot): string[] {
+    const ids = [slot.settings.positionId];
+    const current = slot.bot?.currentTokenId ?? this.storedState(slot.settings.id)?.tokenId;
+    if (typeof current === 'string' && !ids.includes(current)) ids.push(current);
+    return ids;
+  }
 
   private createSlot(settings: SlotSettings): Slot {
     return { settings, cfg: slotConfig(this.opts.settings, settings, this.opts.contracts), busy: false };

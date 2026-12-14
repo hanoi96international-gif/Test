@@ -14,6 +14,7 @@ import {
   h,
   money,
   num,
+  numInput,
   parseNumber,
   percent,
   price,
@@ -700,13 +701,13 @@ export class AppUi {
     const below = h('input', {
       type: 'text',
       inputmode: 'decimal',
-      value: current.art === 'manuell' ? num(current.unten, 4) : '',
+      value: current.art === 'manuell' ? numInput(current.unten, 4) : '',
       'aria-label': 'Abstand nach unten in Prozent',
     });
     const above = h('input', {
       type: 'text',
       inputmode: 'decimal',
-      value: current.art === 'manuell' ? num(current.oben, 4) : '',
+      value: current.art === 'manuell' ? numInput(current.oben, 4) : '',
       'aria-label': 'Abstand nach oben in Prozent',
     });
     const startRadio = h('input', { type: 'radio', name: 'range', checked: current.art === 'start' });
@@ -752,8 +753,8 @@ export class AppUi {
         startRadio.checked = true;
       } else {
         manualRadio.checked = true;
-        below.value = num(range.below, 4);
-        above.value = num(range.above, 4);
+        below.value = numInput(range.below, 4);
+        above.value = numInput(range.above, 4);
       }
       syncFields();
       highlight();
@@ -837,8 +838,8 @@ export class AppUi {
             class: 'chip',
             onclick: () => {
               manualRadio.checked = true;
-              below.value = num(p);
-              above.value = num(p);
+              below.value = numInput(p);
+              above.value = numInput(p);
               syncFields();
               void loadApr();
             },
@@ -903,7 +904,7 @@ export class AppUi {
       compound.appendChild(h('option', { value: String(s.compoundHours), selected: true }, `spätestens alle ${s.compoundHours} h`));
     }
     const wait = h('input', { type: 'number', min: '0', max: '1440', value: String(s.waitMinutes), inputmode: 'numeric' });
-    const slippage = h('input', { type: 'text', inputmode: 'decimal', value: num(s.slippagePercent, 2) });
+    const slippage = h('input', { type: 'text', inputmode: 'decimal', value: numInput(s.slippagePercent, 2) });
     const message = h('p', { class: 'error' });
     this.openDialog(
       `Einstellungen · ${slot.label}`,
@@ -950,7 +951,7 @@ export class AppUi {
       if (network.value) rpc.value = network.value;
     });
     const interval = h('input', { type: 'number', min: '30', max: '3600', value: String(settings.intervalSeconds), inputmode: 'numeric' });
-    const gas = h('input', { type: 'text', inputmode: 'decimal', value: num(settings.maxGasGwei, 4) });
+    const gas = h('input', { type: 'text', inputmode: 'decimal', value: numInput(settings.maxGasGwei, 4) });
     const perDay = h('input', { type: 'number', min: '0', max: '1000', value: String(settings.maxRebalancesPerDay), inputmode: 'numeric' });
     const token = h('input', {
       type: 'password',

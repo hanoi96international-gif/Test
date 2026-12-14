@@ -7,6 +7,7 @@ import {
   ZeroAddress,
   getAddress,
   id,
+  isError,
   parseUnits,
 } from 'ethers';
 
@@ -129,8 +130,14 @@ export class Chain {
       await this.provider.broadcastTransaction(raw);
     } catch (error) {
       if (!isAlreadyKnown(error)) {
-        options.onBroadcastFailed();
-        throw error;
+        if (isDefiniteRejection(error)) {
+          options.onBroadcastFailed();
+          throw error;
+        }
+        // No clear answer (timeout, connection lost, gateway error): the transaction may have reached the node.
+        // It stays recorded; the next round looks for its receipt and nonce and sends it again if it is unknown.
+        this.log(`${options.label}: keine klare Antwort beim Senden (${describeError(error)}), ich prüfe ${this.txLink(hash)} beim nächsten Durchlauf.`);
+        throw new PendingError(hash);
       }
     }
     this.log(`${options.label}: gesendet ${this.txLink(hash)}`);
@@ -267,6 +274,27 @@ export function describeError(error: unknown): string {
     return parts.join(' – ');
   }
   return String(error);
+}
+
+/**
+ * True if the node itself refused the transaction, so it is neither in the mempool nor in a block and may be
+ * signed again with a new nonce. Without such an answer it may have arrived, and sending it again could run a
+ * step twice.
+ */
+export function isDefiniteRejection(error: unknown): boolean {
+  if (isError(error, 'INSUFFICIENT_FUNDS') || isError(error, 'NONCE_EXPIRED') || isError(error, 'REPLACEMENT_UNDERPRICED')) {
+    return true;
+  }
+  // any other error object in the JSON-RPC answer: ethers reports it as UNKNOWN_ERROR with the node's message
+  if (!isError(error, 'UNKNOWN_ERROR')) return false;
+  const message = (error as { error?: { message?: unknown } }).error?.message;
+  if (typeof message !== 'string') return false;
+  if (/time ?out|timed out|upstream|gateway|unavailable|temporar|try again|rate|too many|busy|overload|internal/i.test(message)) {
+    return false;
+  }
+  return /fee|underpriced|gas|intrinsic|invalid|exceeds|nonce|insufficient|tip|chain ?id|signature|sender|too large|oversized|not supported/i.test(
+    message,
+  );
 }
 
 function isAlreadyKnown(error: unknown): boolean {

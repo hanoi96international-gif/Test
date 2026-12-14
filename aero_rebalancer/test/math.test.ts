@@ -157,6 +157,23 @@ test('refineSwap accounts for the price impact of the swap itself', () => {
   assert.ok(after < 1e-4, `refined estimate is off by ${after}`);
 });
 
+test('refineSwap halves a swap whose quote pushes the price past the far end of the range', () => {
+  const sqrtA = sqrtPriceAtTick(-50);
+  const sqrtB = sqrtPriceAtTick(50);
+  // selling token1 drives the price up: after the quote it is above the range
+  assert.deepEqual(refineSwap(1e18, 1e18, { zeroForOne: false, amountIn: 5e17 }, 4e17, sqrtPriceAtTick(80), sqrtA, sqrtB), {
+    zeroForOne: false,
+    amountIn: 2.5e17,
+  });
+  // selling token0 drives it down: after the quote it is below the range
+  assert.deepEqual(refineSwap(1e18, 0, { zeroForOne: true, amountIn: 6e17 }, 5e17, sqrtPriceAtTick(-90), sqrtA, sqrtB), {
+    zeroForOne: true,
+    amountIn: 3e17,
+  });
+  // still on the near side: everything has to be swapped, as before
+  assert.equal(refineSwap(0, 1e18, { zeroForOne: false, amountIn: 1e18 }, 9e17, sqrtPriceAtTick(-60), sqrtA, sqrtB).amountIn, 1e18);
+});
+
 test('amountsForLiquidity: one token outside the range, both inside, continuous at the edges', () => {
   const sqrtA = sqrtPriceAtTick(0);
   const sqrtB = sqrtPriceAtTick(1000);
