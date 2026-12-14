@@ -35,6 +35,9 @@ const READ_MS = 60_000;
 const MODE_LABELS = { aus: 'Aus', beobachten: 'Nur beobachten', automatisch: 'Automatisch' } as const;
 const COMPOUND_CHOICES = [0, 1, 2, 4, 6, 8, 12, 24];
 const RANGE_CHIPS = [0.5, 1.5, 3.5, 10];
+/** Start of the warning before something stops an open rebalance or compound; the caller says until when. */
+const OPEN_OPERATION_WARNING =
+  'Gerade läuft ein Rebalance oder Compound. Er bleibt dann an dieser Stelle stehen: schon abgezogene Token liegen im Wallet,';
 
 export interface UiHooks {
   platform: AppPlatform;
@@ -289,13 +292,22 @@ export class AppUi {
     const settings = this.hooks.settings;
     const background = this.hooks.platform.backgroundStatus();
     const running = h('input', { type: 'checkbox', checked: settings.running, 'aria-label': 'Bot im Hintergrund' });
-    running.addEventListener('change', () => {
+    const setRunning = (on: boolean) =>
       this.act(() => {
-        this.hooks.setRunning(running.checked);
-        return running.checked
+        this.hooks.setRunning(on);
+        return on
           ? 'Der Bot läuft jetzt im Hintergrund, auch wenn die App geschlossen ist.'
           : 'Bot ist aus: es wird nichts mehr geprüft oder gesendet.';
       });
+    running.addEventListener('change', () => {
+      if (!running.checked && this.engine?.rebalanceOpen()) {
+        running.checked = true; // stays on unless confirmed
+        this.confirm('Bot ausschalten?', `${OPEN_OPERATION_WARNING} bis du den Bot wieder einschaltest.`, 'Trotzdem ausschalten', () =>
+          setRunning(false),
+        );
+        return;
+      }
+      setRunning(running.checked);
     });
     const awake = h('input', { type: 'checkbox', checked: settings.keepAwake, 'aria-label': 'Handy wach halten' });
     awake.addEventListener('change', () => {
@@ -375,7 +387,15 @@ export class AppUi {
             class: slot.settings.mode === mode ? 'active' : '',
             onclick: () => {
               if (slot.settings.mode === mode) return;
-              if (mode === 'automatisch') {
+              if (slot.settings.mode === 'automatisch' && this.engine!.positionRebalanceOpen(slot.id)) {
+                // only "Automatisch" finishes an open rebalance
+                this.confirm(
+                  `Auf „${MODE_LABELS[mode]}“ stellen?`,
+                  `${OPEN_OPERATION_WARNING} bis du wieder auf „Automatisch“ stellst.`,
+                  'Trotzdem umstellen',
+                  () => this.setMode(slot.id, mode),
+                );
+              } else if (mode === 'automatisch') {
                 this.confirm(
                   'Automatisch handeln?',
                   'Der Bot sendet dann selbst Transaktionen: Rebalance, wenn die Position außerhalb der Range ist, und Auto-Compound. Lass ihn vorher am besten eine Weile „Nur beobachten“.',

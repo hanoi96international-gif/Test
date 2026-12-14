@@ -115,6 +115,10 @@ beliebig viele Positionen hinzufügen. Jede hat einen eigenen **Modus**:
 ein Rebalance oder Compound nicht fertig, warnt die App: Wer dann „Trotzdem entfernen“ wählt, findet die schon
 abgezogenen Tokens im Wallet, der Bot kümmert sich nicht mehr darum. Besser erst fertig laufen lassen.
 
+Dasselbe gilt, wenn du mitten in einem Rebalance oder Compound eine Position von „Automatisch“ auf „Aus“
+oder „Nur beobachten“ stellst oder den Bot ganz ausschaltest: Die App fragt nach, denn der Vorgang bleibt
+dann stehen, und die schon abgezogenen Tokens liegen im Wallet, bis der Bot wieder automatisch läuft.
+
 ### Im Hintergrund laufen lassen
 
 Oben in der App **„Bot im Hintergrund“** einschalten. Dann läuft ein Hintergrunddienst mit einer festen
@@ -391,7 +395,8 @@ lokale Chain mit Pool, Gauge, Gauge-Tape, Position-Manager, Router und Quoter un
   über das echte Startkommando, inklusive Warten auf die Mindest-Stakezeit;
 - ungestakte Position läuft nach unten aus dem Bereich, der Bot „stürzt“ zweimal mitten im Rebalance ab
   (vor dem Senden und direkt nach dem Swap) und macht danach korrekt weiter;
-- eine signierte Transaktion geht verloren, der Bot erkennt das und sendet den Schritt neu;
+- eine signierte Transaktion geht verloren, der Bot erkennt das, prüft nach einer Minute noch einmal
+  (eine nachhinkende Node könnte sie sonst fälschlich als verloren melden) und sendet den Schritt dann neu;
 - `npm run status` zeigt den Plan, ohne etwas zu senden;
 - Auto-Compound einer ungestakten Position: Gebühren einsammeln, tauschen, in dieselbe Position einzahlen;
 - die Position wird mitten im Rebalance von Hand aufgelöst, der Bot bricht ab, ohne etwas anzufassen.

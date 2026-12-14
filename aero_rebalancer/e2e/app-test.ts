@@ -452,7 +452,23 @@ ok(`Automatischer Rebalance aus der App: #${firstId} -> #${newId}, ±1,5 %, gest
 console.log('\n=== Compound (gestaked: AERO -> Pool-Token) ===');
 await mine(20, 180); // AERO rewards accrue, minimum stake time passes
 const liquidityBefore = fresh.liquidity;
+// the chain holds the transactions back for a moment: the compound stays open while the app is tried
+await provider.send('evm_setAutomine', [false]);
 await card.getByRole('button', { name: 'Jetzt compounden' }).click();
+await until('Compound offen', async () => Boolean(JSON.parse((await storage())[stateKey] ?? '{}').rebalance?.pendingTx), 60);
+await until('Compound in der Karte', async () => (await card.innerText()).includes('Compound läuft'), 30);
+await page.locator('label.switch', { hasText: 'Bot im Hintergrund' }).click();
+await page.getByText('Bot ausschalten?').waitFor();
+await page.locator('.dialog').getByRole('button', { name: 'Abbrechen' }).click();
+assert.equal(await page.locator('label.switch input').first().isChecked(), true, 'ohne Bestätigung bleibt der Bot an');
+assert.equal(await page.evaluate(() => (window as any).__bot.enabled), true, 'Hintergrunddienst bleibt an');
+await card.getByRole('button', { name: 'Nur beobachten' }).click();
+await page.getByText('Auf „Nur beobachten“ stellen?').waitFor();
+await page.locator('.dialog').getByRole('button', { name: 'Abbrechen' }).click();
+assert.equal(JSON.parse((await storage()).einstellungen!).slots[0].mode, 'automatisch', 'ohne Bestätigung bleibt der Modus');
+await provider.send('evm_setAutomine', [true]);
+await provider.send('evm_mine', []);
+ok('Während eines offenen Compound: Ausschalten und Wechsel des Modus nur nach Rückfrage');
 await until(
   'Compound fertig',
   async () => {

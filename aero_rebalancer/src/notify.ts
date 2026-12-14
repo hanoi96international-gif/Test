@@ -1,4 +1,4 @@
-import { type PostFn, fetchPost } from './http.ts';
+import { type PostFn, fetchPost, redact } from './http.ts';
 
 export interface Notifier {
   log(message: string): void;
@@ -18,16 +18,13 @@ export async function sendTelegram(
   warn: (message: string) => void,
   post: PostFn = fetchPost,
 ): Promise<boolean> {
+  const url = `https://api.telegram.org/bot${token}/sendMessage`;
   try {
-    const response = await post(
-      `https://api.telegram.org/bot${token}/sendMessage`,
-      JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true }),
-      10_000,
-    );
+    const response = await post(url, JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true }), 10_000);
     if (response.status >= 200 && response.status < 300) return true;
     warn(`Telegram-Nachricht fehlgeschlagen (HTTP ${response.status}).`);
   } catch (error) {
-    warn(`Telegram nicht erreichbar: ${(error as Error).message}`);
+    warn(`Telegram nicht erreichbar: ${redact((error as Error).message, url)}`);
   }
   return false;
 }

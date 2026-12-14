@@ -8,7 +8,7 @@ import {
   Network,
   makeError,
 } from 'ethers';
-import { type HttpResponse, type PostFn, hostOf } from '../http.ts';
+import { type HttpResponse, type PostFn, hostOf, redact } from '../http.ts';
 
 export { type HttpResponse, type PostFn, fetchPost, hostOf } from '../http.ts';
 
@@ -74,7 +74,7 @@ export class PostRpcProvider extends JsonRpcApiProvider {
     try {
       response = await this.post(this.url, JSON.stringify(payload), this.timeoutMs);
     } catch (error) {
-      throw makeError(`RPC ${hostOf(this.url)} nicht erreichbar: ${(error as Error).message}`, 'NETWORK_ERROR', {
+      throw makeError(`RPC ${hostOf(this.url)} nicht erreichbar: ${redact((error as Error).message, this.url)}`, 'NETWORK_ERROR', {
         event: 'request',
       });
     }
@@ -101,7 +101,7 @@ export async function fetchChainId(url: string, post: PostFn): Promise<bigint> {
   try {
     response = await post(url, JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_chainId', params: [] }), 15_000);
   } catch (error) {
-    throw new Error(`RPC ${hostOf(url)} nicht erreichbar (${(error as Error).message}).`);
+    throw new Error(`RPC ${hostOf(url)} nicht erreichbar (${redact((error as Error).message, url)}).`);
   }
   if (response.status < 200 || response.status >= 300) {
     throw new Error(`RPC ${hostOf(url)} antwortet mit HTTP ${response.status}.`);

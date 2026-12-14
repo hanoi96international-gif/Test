@@ -19,6 +19,17 @@ export const fetchPost: PostFn = async (url, body, timeoutMs) => {
   return { status: response.status, body: await response.text() };
 };
 
+/** Error text of a request without the path of its URL: it may hold a key (RPC API key, Telegram bot token). */
+export function redact(message: string, url: string): string {
+  try {
+    const { pathname, search } = new URL(url);
+    const secret = `${pathname}${search}`;
+    return secret.length > 1 ? message.split(secret).join('/…') : message;
+  } catch {
+    return message;
+  }
+}
+
 /** Host of a URL only: many RPC URLs contain an API key. */
 export function hostOf(url: string): string {
   try {

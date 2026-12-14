@@ -63,6 +63,12 @@ const MAX_REPLANS = 3;
 /** Pause after the price left the planned range several times in a row (avoids swapping back and forth). */
 const REPLAN_PAUSE_MS = 15 * 60_000;
 const STUCK_MS = 15 * 60_000;
+/**
+ * A transaction counts as replaced only if it still looks so this long after the first time: a node behind a
+ * load balancer that lags a few blocks can show the nonce as used but not yet know the receipt. Sending the
+ * step again in that moment would run it twice (a second swap).
+ */
+const DROPPED_CONFIRM_MS = 60_000;
 const HOUR_MS = 60 * 60_000;
 const DAY_MS = 24 * HOUR_MS;
 const HEARTBEAT_MS = 10 * 60_000;
@@ -707,7 +713,7 @@ export class Rebalancer {
     const oracle = this.oracle!;
     const view = this.view!;
     const weth = oracle.wethAddress;
-    const ethUsd = weth ? await oracle.usd(weth) : undefined;
+    const ethUsd = weth ? await oracle.usd(weth).catch(() => undefined) : undefined;
     if (ethUsd === undefined) return undefined;
     let value: number | undefined;
     if (position.staked) {
@@ -715,7 +721,10 @@ export class Rebalancer {
       const usd = reward ? await oracle.usd(getAddress(reward)).catch(() => undefined) : undefined;
       if (usd !== undefined) value = (view.rewards ?? 0) * usd;
     } else {
-      const [usd0, usd1] = await Promise.all([oracle.usd(meta.token0.address), oracle.usd(meta.token1.address)]);
+      const [usd0, usd1] = await Promise.all([
+        oracle.usd(meta.token0.address).catch(() => undefined),
+        oracle.usd(meta.token1.address).catch(() => undefined),
+      ]);
       if (usd0 !== undefined && usd1 !== undefined) value = view.fees0 * usd0 + view.fees1 * usd1;
     }
     if (value === undefined) return undefined;
@@ -1333,11 +1342,24 @@ export class Rebalancer {
         rb.pendingTx = undefined;
         this.save();
         throw new RevertedError(pending.hash, this.chain.txLink(pending.hash));
-      case 'dropped':
-        // replaced by the cancel transaction: its gas is paid
-        if (pending.cancelHash) {
-          const cancel = await this.chain.provider.getTransactionReceipt(pending.cancelHash).catch(() => null);
-          if (cancel) await this.recordGas(cancel);
+      case 'dropped': {
+        // replaced by our cancel transaction: that is certain, and its gas is paid
+        const cancel = pending.cancelHash
+          ? await this.chain.provider.getTransactionReceipt(pending.cancelHash).catch(() => null)
+          : null;
+        if (cancel) {
+          await this.recordGas(cancel);
+        } else {
+          pending.droppedSince ??= Date.now();
+          if (Date.now() - pending.droppedSince < DROPPED_CONFIRM_MS) {
+            this.save();
+            this.throttledLog(
+              `Die Nonce von ${this.chain.txLink(pending.hash)} ist schon benutzt, die Node kennt die Transaktion aber ` +
+                'nicht. Ich prüfe in einer Minute noch einmal, bevor ich den Schritt neu sende.',
+              `dropped-${pending.hash}`,
+            );
+            return false;
+          }
         }
         rb.pendingTx = undefined;
         // a swap with the minimal priority fee that never got in (busy chain): next time with the normal fee
@@ -1345,10 +1367,13 @@ export class Rebalancer {
         this.save();
         this.out.warn(`Transaktion ${pending.hash} wurde nicht ausgeführt. Ich sende den Schritt neu.`);
         return true;
+      }
       case 'unconfirmed':
+        pending.droppedSince = undefined;
         this.throttledLog(`Transaktion ${this.chain.txLink(pending.hash)} ist im Block, die Node liefert den Beleg noch nicht.`);
         return false;
       case 'pending':
+        pending.droppedSince = undefined;
         if (!pending.cancelSentAt && Date.now() - pending.sentAt > STUCK_MS) {
           const hash = await this.chain.cancel(pending);
           pending.cancelSentAt = Date.now();
@@ -1678,10 +1703,12 @@ export class Rebalancer {
     let pnl: PnlValue[] | undefined;
     if (stats) {
       if (stats.unit === 'USD') {
-        const [usd0, usd1] = await Promise.all([this.oracle!.usd(meta.token0.address), this.oracle!.usd(meta.token1.address)]);
+        // a price that cannot be read now only skips this sample: it must never stop the check of the range
+        const usd = (address: string) => this.oracle!.usd(address).catch(() => undefined);
+        const [usd0, usd1] = await Promise.all([usd(meta.token0.address), usd(meta.token1.address)]);
         if (usd0 !== undefined && usd1 !== undefined) {
           totalValue = total0 * usd0 + total1 * usd1;
-          const rewardUsd = rewards && reward ? await this.oracle!.usd(reward.address) : undefined;
+          const rewardUsd = rewards && reward ? await usd(reward.address) : undefined;
           if (rewards && rewardUsd !== undefined) totalValue += rewards * rewardUsd;
         }
       } else {
@@ -1871,7 +1898,7 @@ export class Rebalancer {
   private async recordPayout(token: TokenInfo, amount: bigint): Promise<void> {
     const stats = this.state.stats;
     if (!stats || stats.unit !== 'USD') return;
-    const usd = await this.oracle!.usd(token.address);
+    const usd = await this.oracle!.usd(token.address).catch(() => undefined);
     if (usd !== undefined) stats.payout += Number(formatUnits(amount, token.decimals)) * usd;
   }
 
@@ -1879,7 +1906,7 @@ export class Rebalancer {
     const oracle = this.oracle!;
     const weth = oracle.wethAddress;
     if (!weth || !this.state.stats) return undefined;
-    if (this.state.stats.unit === 'USD') return oracle.usd(weth);
+    if (this.state.stats.unit === 'USD') return oracle.usd(weth).catch(() => undefined);
     const meta = this.state.pool ? this.pools.get(this.state.pool) : undefined;
     return meta?.token1.address === weth ? 1 : undefined;
   }

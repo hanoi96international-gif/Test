@@ -13,6 +13,8 @@ export interface PendingTx {
   cancelSentAt?: number;
   /** Hash of that replacement, to book its gas. */
   cancelHash?: string;
+  /** First time the nonce looked used by another transaction (confirmed only a while later). */
+  droppedSince?: number;
 }
 
 /** A rebalance (new position in a new range) or a compound (fees and rewards back into the same position). */

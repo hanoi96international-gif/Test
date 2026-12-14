@@ -1,6 +1,7 @@
 // Dollar prices from the pools of the Aero factory (spot prices, for display and cost estimates only).
 import { Contract, type Provider, ZeroAddress, getAddress } from 'ethers';
 import { ERC20_ABI, FACTORY_ABI, POOL_ABI } from './abis.ts';
+import { isDefinite } from './apr.ts';
 
 const STABLE_SYMBOLS = new Set(['USDC', 'USDBC', 'USDC.E', 'USDT', 'USDT0', 'DAI', 'USDS', 'LUSD', 'GHO', 'PYUSD', 'FRAX', 'CRVUSD']);
 const WETH_SYMBOLS = new Set(['WETH']);
@@ -141,7 +142,9 @@ export class PriceOracle {
       const token = { address, symbol: String(symbol), decimals: Number(decimals) };
       this.tokens.set(address, token);
       return token;
-    } catch {
+    } catch (error) {
+      // remembered only if it is no token at all; after a network hiccup it is asked again (an error here)
+      if (!isDefinite(error)) throw error;
       this.tokens.set(address, null);
       return undefined;
     }

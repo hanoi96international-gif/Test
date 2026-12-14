@@ -454,7 +454,12 @@ export class Engine {
 
   /** Positions of the wallet with liquidity that are not staked (staked ones belong to the gauge). */
   async findPositions(): Promise<FoundPosition[]> {
-    if (!this.provider) await this.connect();
+    // connecting replaces the provider of the bots: never in the middle of a cycle
+    if (!this.provider) {
+      await this.exclusive(async () => {
+        if (!this.provider) await this.connect();
+      });
+    }
     const provider = this.provider!;
     const npm = new Contract(this.opts.contracts.positionManager, POSITION_MANAGER_ABI, provider);
     const factory = new Contract(getAddress(await npm.factory()), FACTORY_ABI, provider);

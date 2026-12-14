@@ -2,7 +2,7 @@
 // Read on-chain from the "tapes" of the Aero contracts: the gauge tape records the emissions of every gauge, the
 // pool tape the swap fees of every pool. Values are instantaneous estimates (current liquidity, current prices,
 // emission and fee rate of the last 24 hours) and assume the price stays inside the range.
-import { Contract, type Provider, ZeroAddress, getAddress } from 'ethers';
+import { Contract, type Provider, ZeroAddress, getAddress, isError } from 'ethers';
 import { sqrtPriceAtTick } from './math.ts';
 
 const YEAR_SECONDS = 365 * 24 * 3600;
@@ -199,8 +199,9 @@ export class AprReader {
       try {
         const address = getAddress(await new Contract(factory, TAPE_OWNER_ABI, this.provider).clGaugeTape());
         if (address !== ZeroAddress) tape = new Contract(address, GAUGE_TAPE_ABI, this.provider);
-      } catch {
-        // factory without tape
+      } catch (error) {
+        // only a factory without tape is remembered; a network hiccup is asked again next time
+        if (!isDefinite(error)) return null;
       }
       this.gaugeTapes.set(factory, tape);
     }
@@ -209,14 +210,30 @@ export class AprReader {
 
   private async getPoolTape(): Promise<Contract | null> {
     if (this.poolTape === undefined) {
-      this.poolTape = null;
+      let tape: Contract | null = null;
       try {
         const address = getAddress(await new Contract(this.clFactory, TAPE_OWNER_ABI, this.provider).clPoolTape());
-        if (address !== ZeroAddress) this.poolTape = new Contract(address, POOL_TAPE_ABI, this.provider);
-      } catch {
-        // factory without tape
+        if (address !== ZeroAddress) tape = new Contract(address, POOL_TAPE_ABI, this.provider);
+      } catch (error) {
+        if (!isDefinite(error)) return null;
       }
+      this.poolTape = tape;
     }
     return this.poolTape;
   }
+}
+
+/**
+ * The contract itself answered (revert, no such function): unlike a network error, asking again changes nothing.
+ * ethers turns every error answer to an eth_call into CALL_EXCEPTION, also "rate limit" or "header not found" of
+ * the node: a real revert carries revert data or says "revert". BAD_DATA also stands for a broken RPC answer
+ * ("missing response"); only a call result that does not fit the ABI is final.
+ */
+export function isDefinite(error: unknown): boolean {
+  if (isError(error, 'CALL_EXCEPTION')) {
+    if (typeof error.data === 'string') return true;
+    const answer = (error.info as { error?: { message?: unknown } } | undefined)?.error?.message;
+    return typeof answer === 'string' && /revert/i.test(answer);
+  }
+  return isError(error, 'BAD_DATA') && typeof (error.info as { method?: unknown } | undefined)?.method === 'string';
 }

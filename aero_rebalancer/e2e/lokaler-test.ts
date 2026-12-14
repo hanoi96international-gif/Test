@@ -2,7 +2,7 @@
 // Preparation: e2e/vorbereiten.sh, then: npm run e2e
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -164,6 +164,15 @@ async function value(id: bigint | undefined, extra0: bigint, extra1: bigint): Pr
 
 function readState(file: string): BotState {
   return JSON.parse(readFileSync(file, 'utf8')) as BotState;
+}
+
+/** As if the first "nonce used, transaction unknown" had been seen two minutes ago (the bot waits a minute). */
+function backdateDropped(file: string): void {
+  const state = readState(file);
+  const pending = state.rebalance!.pendingTx!;
+  assert.ok(pending.droppedSince, 'beim ersten Mal noch nicht neu senden');
+  pending.droppedSince -= 120_000;
+  writeFileSync(file, JSON.stringify(state, null, 2));
 }
 
 function env(extra: Record<string, string>): Record<string, string> {
@@ -414,6 +423,11 @@ console.log('\n=== C: signierte Transaktion geht verloren (Nonce anderweitig ben
   await (await botB.sendTransaction({ to: botB.address, value: 0n, nonce: lost.nonce })).wait();
   const run2 = await inProcessBot('C2', KEYS[4]!, extra, lines);
   await run2.tick();
+  // a lagging node looks the same for a moment: the step is sent again only when it still looks so a minute later
+  assert.equal(readState(stateB).rebalance?.pendingTx?.hash, lost.hash, 'noch nicht neu gesendet');
+  backdateDropped(stateB);
+  const run3 = await inProcessBot('C3', KEYS[4]!, extra, lines);
+  await run3.tick();
   state = readState(stateB);
   assert.equal(state.rebalance, undefined);
   assert.equal(state.history.length, 2);
@@ -424,7 +438,7 @@ console.log('\n=== C: signierte Transaktion geht verloren (Nonce anderweitig ben
   const after = await balances(botB.address);
   assert.equal(after[0] - foreignB[0], BigInt(state.leftover0), 'Reste korrekt übernommen (token0)');
   assert.equal(after[1] - foreignB[1], BigInt(state.leftover1), 'Reste korrekt übernommen (token1)');
-  ok(`C: verlorene Transaktion erkannt, Schritt neu gesendet: #${id} -> #${state.tokenId}, Reste mitverwendet`);
+  ok(`C: verlorene Transaktion erst nach zweiter Prüfung neu gesendet: #${id} -> #${state.tokenId}, Reste mitverwendet`);
 }
 
 // ================================================================== D: status check
@@ -497,7 +511,10 @@ console.log('\n=== E: Position wird während des Rebalance von Hand aufgelöst =
   const wallet = await balances(botB.address);
   const run2 = await inProcessBot('E2', KEYS[4]!, extra, lines);
   await run2.tick();
-  await run2.tick();
+  backdateDropped(stateB);
+  const run3 = await inProcessBot('E3', KEYS[4]!, extra, lines);
+  await run3.tick();
+  await run3.tick();
   const state = readState(stateB);
   assert.equal(state.rebalance, undefined, 'Rebalance muss abgebrochen sein');
   assert.equal(state.tokenId, id.toString());
