@@ -67,3 +67,45 @@ Lokal: `python -m bounty_radar --sprachen python --min-betrag 100` (ohne Token l
 
 **Ehrlich:** Beliebte Bounties sind schnell vergeben, und manche Projekte nehmen nur Fixes von
 Leuten an, die ihren Code gut kennen. Der Radar spart dir die Suche, die eigentliche Arbeit ist der Fix.
+
+---
+
+# 🏝️ FairStay Bali (Prototyp)
+
+Bewertet Preise von Unterkünften auf Bali, von der einfachen Pension bis zur Luxusvilla:
+**Ist der Preis gut?** Verglichen wird mit ähnlichen Unterkünften (gleiches Segment, gleiche Gegend,
+ähnliche Größe, Pool, Strandnähe, Bewertung, Service) und mit dem üblichen Preis derselben Unterkunft.
+Ein **Top-Deal** muss beides schaffen: deutlich unter dem fairen Preis und deutlich unter dem eigenen Normalpreis.
+
+| Stufe | Regel (Startwerte) |
+|---|---|
+| Top-Deal | unter dem fairen Preis um die Schwelle des Segments **und** mindestens 15 % unter dem eigenen üblichen Preis, gute Bewertung |
+| Sehr guter Preis | unter dem fairen Preis um die Schwelle des Segments |
+| Guter Preis | 5 % unter dem fairen Preis bis zur Schwelle |
+| Fairer Preis | bis 5 % darunter oder darüber |
+| Teuer | mehr als 5 % über dem fairen Preis |
+
+Schwellen: Einfach 25 % (mind. 5 €/Nacht), Komfort 20 % (10 €), Villa 20 % (20 €), Luxus 15 % (60 €).
+Der faire Preis ist der Median von 8 bis 20 ähnlichen Unterkünften für dieselben Nächte, korrigiert um
+Unterschiede (Schlafzimmer, Strandnähe, Frühstück, Personal, Blick, Bewertung), siehe `fairstay/modell.py`.
+
+**Ausprobieren (erfundene Beispieldaten):**
+
+```bash
+python -m fairstay demo          # schreibt dist/fairstay/index.html
+python -m pytest -q tests
+```
+
+**Mit echten Preisen** (braucht ein Konto bei [SerpApi](https://serpapi.com), Daten aus Google Hotels):
+
+```bash
+export SERPAPI_KEY=...                     # nie ins Repo schreiben
+python -m fairstay sammeln --probe         # eine Suche, zeigt den Aufbau der Antwort
+python -m fairstay sammeln                 # 3 Gegenden × 8 Anreisetage × 4 Segmente = 96 Suchen
+python -m fairstay seite                   # bewertet und baut dist/fairstay/index.html
+```
+
+**Ehrlich:** Das ist ein Prototyp. Das Antwortformat von SerpApi ist nach der Dokumentation umgesetzt und
+noch nicht an einer echten Antwort geprüft. In echten Daten fehlt noch die Entfernung zum Strand
+(kommt später aus OpenStreetMap), und das Kennzeichen „Luxus“ ist vorläufig und muss von Hand bestätigt werden.
+Die Bewertung wird erst nach einigen Wochen gesammelter Preise gut, weil der eigene Normalpreis eine Preisgeschichte braucht.
